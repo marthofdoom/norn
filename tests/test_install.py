@@ -408,6 +408,54 @@ class UserInstall(Base):
         left = [os.path.join(d, f) for d, _, fs in os.walk(self.home) for f in fs]
         self.assertEqual(left, [])
 
+    def pyc(self, others=()):
+        d = self.home + "/.local/lib/norn/__pycache__"
+        os.makedirs(d, exist_ok=True)
+        for n in ("norn_common.cpython-313.pyc", "norn-gui.cpython-313.pyc") + tuple(others):
+            open(d + "/" + n, "w").close()
+        return d
+
+    def test_uninstall_removes_our_bytecode_and_then_the_directories(self):
+        self.assertEqual(self.sh("--user").returncode, 0)
+        self.pyc()
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        self.assertFalse(os.path.exists(self.home + "/.local/lib/norn"))
+
+    def test_uninstall_leaves_bytecode_of_other_modules_and_the_directory(self):
+        self.assertEqual(self.sh("--user").returncode, 0)
+        d = self.pyc(["someone_else.cpython-313.pyc"])
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        self.assertEqual(os.listdir(d), ["someone_else.cpython-313.pyc"])
+
+    def test_the_first_version_of_install_sh_leaves_a_directory_that_norn_setup_ignores(self):
+        # the install.sh of the first commit does not know __pycache__: its uninstall leaves the directory behind
+        import shutil
+        import subprocess
+        old = subprocess.run(["git", "-C", _path.ROOT, "show", "8318fc5:install.sh"], capture_output=True, text=True)
+        if old.returncode != 0:
+            self.skipTest("the first commit is not available")
+        tree = self.tmp.name + "/old"
+        os.makedirs(tree)
+        for d in ("src", "user", "assets", "root"):
+            shutil.copytree(os.path.join(_path.ROOT, d), tree + "/" + d)
+        with open(tree + "/install.sh", "w") as f:
+            f.write(old.stdout)
+        env = dict(os.environ, HOME=self.home, PATH=self.stub + ":" + os.environ["PATH"], ROOT_PREFIX=self.prefix,
+                   PROC_SWAPS=self.swaps, DRM_DIR=self.drm, SUDO_UID="4242")
+        env.pop("XDG_CONFIG_HOME", None)
+        env.pop("XDG_DATA_HOME", None)
+
+        def run(*a):
+            return subprocess.run(["bash", tree + "/install.sh"] + list(a), env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run("--user").returncode, 0)
+        self.pyc()
+        run("--user", "uninstall")                                  # may name a desktop file it did not write: the exit code is not the point
+        self.assertTrue(os.path.isdir(self.home + "/.local/lib/norn/__pycache__"))      # the trap
+        setup = os.path.join(_path.ROOT, "packaging", "norn-setup")
+        r = subprocess.run(["bash", setup, "--user"], env=dict(env, ROOT_PREFIX=self.prefix, NORN_SHARE=self.tmp.name + "/none"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotIn("still present", r.stderr)
+
     def test_icons_desktop_file_rename_and_upgrade(self):
         d = self.home + "/.local/share"
         old = d + "/applications/norn-gui.desktop"

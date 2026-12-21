@@ -258,7 +258,7 @@ class Gui(Fixture, unittest.TestCase):
     def typed(self, text, scan, action):
         """Type text with the picker replaced by a scripted answer: action(dlg) runs instead of exec()."""
         w = self.gui.Win(Fake())
-        w.scan = lambda: scan
+        w.data.scan = lambda: scan
         seen = []
         orig = self.gui.PickerDialog.exec
 

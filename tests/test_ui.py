@@ -49,6 +49,54 @@ class Ui(unittest.TestCase):
         self.assertFalse(os.path.exists(p))
         self.assertEqual(norn_ui.set_autostart(False, "/x"), "")            # nothing there: fine
 
+    def test_autostart_file_content_is_exact(self):
+        norn_ui.launcher_command, was = lambda script: ["/usr/bin/python3", script], norn_ui.launcher_command   # not the host's wrapper
+        try:
+            self.assertEqual(norn_ui.set_autostart(True, "/opt/x y/norn-gui.py"), "")
+        finally:
+            norn_ui.launcher_command = was
+        with open(norn_ui.autostart_path()) as f:
+            self.assertEqual(f.read(), "[Desktop Entry]\nType=Application\nName=Norn\nComment=Norn in the tray\n"
+                             "Exec=/usr/bin/python3 \"/opt/x y/norn-gui.py\" --tray\nIcon=io.github.marthofdoom.norn\nTerminal=false\n"
+                             "StartupNotify=false\nX-GNOME-Autostart-enabled=true\nX-KDE-autostart-after=panel\n# norn-managed-file\n")
+
+    def test_an_old_entry_of_ours_is_rewritten_a_current_or_foreign_one_is_not(self):
+        p = norn_ui.autostart_path()
+        os.makedirs(os.path.dirname(p))
+        old = ("[Desktop Entry]\nType=Application\nName=Norn\nComment=Norn in the tray\nExec=/x --tray\n"
+               "Icon=io.github.marthofdoom.norn\nTerminal=false\nX-GNOME-Autostart-enabled=true\n# norn-managed-file\n")
+        with open(p, "w") as f:
+            f.write(old)
+        self.assertTrue(norn_ui.refresh_autostart("/x"))
+        with open(p) as f:
+            t = f.read()
+        for line in norn_ui.AUTOSTART_LINES:
+            self.assertIn(line + "\n", t)
+        self.assertFalse(norn_ui.refresh_autostart("/x"))                   # current: nothing to do
+        with open(p, "w") as f:
+            f.write("[Desktop Entry]\nName=mine\n")
+        self.assertFalse(norn_ui.refresh_autostart("/x"))                   # foreign: untouched
+        with open(p) as f:
+            self.assertEqual(f.read(), "[Desktop Entry]\nName=mine\n")
+        os.unlink(p)
+        self.assertFalse(norn_ui.refresh_autostart("/x"))                   # none: not created
+
+    def test_an_entry_the_user_turned_off_stays_off_until_the_window_turns_it_on(self):
+        p = norn_ui.autostart_path()
+        os.makedirs(os.path.dirname(p))
+        for line in ("X-GNOME-Autostart-enabled=false", "Hidden=true"):
+            text = ("[Desktop Entry]\nType=Application\nName=Norn\nExec=/x --tray\n%s\n# norn-managed-file\n" % line)
+            with open(p, "w") as f:
+                f.write(text)
+            self.assertEqual(norn_ui.autostart_state(), "off", line)
+            self.assertFalse(norn_ui.refresh_autostart("/x"))                   # not rewritten at startup
+            with open(p) as f:
+                self.assertEqual(f.read(), text)
+            self.assertEqual(norn_ui.set_autostart(True, "/x"), "")             # the window's switch rewrites it
+            self.assertEqual(norn_ui.autostart_state(), "on")
+            with open(p) as f:
+                self.assertIn("X-GNOME-Autostart-enabled=true\n", f.read())
+
     def test_a_file_that_is_not_ours_is_never_touched(self):
         p = norn_ui.autostart_path()
         os.makedirs(os.path.dirname(p))

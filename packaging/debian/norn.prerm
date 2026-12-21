@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# removal undoes what "norn-setup USER" did; never on upgrade, failed-upgrade or deconfigure (another package being replaced)
+case "$1" in
+    remove)
+        if command -v norn-setup >/dev/null; then norn-setup --undo || true; fi
+        if [ -d /run/systemd/system ]; then systemctl stop norn-control.service 2>/dev/null || true; fi ;;
+esac
+#DEBHELPER#
+exit 0

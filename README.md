@@ -55,6 +55,78 @@ step is skipped. The installer checks for missing packages and names them; it do
 
 ## Install
 
+There are three ways: the Debian package (recommended on Debian, Ubuntu and derivatives), the Flatpak (the window and tray
+only) and `install.sh` from the source. Nothing has been tested with a real game, whichever you choose.
+
+### Debian package
+
+`norn_0.1.0-1_all.deb` (build it with `packaging/build-deb.sh OUTDIR`) contains everything: the root service
+(`norn@UID`), the switches service with its D-Bus and polkit files, the watcher, the window (`/usr/bin/norn`), the tray
+icon, the desktop and AppStream files, the icons and `/etc/norn.conf` (a conffile, every game mode feature off). Programs are
+in `/usr/libexec/norn`, units in `/usr/lib/systemd`, D-Bus and polkit files in `/usr/share`.
+
+**Installing it changes nothing about how the system behaves.** No service is enabled, no sysctl or GameMode file is
+written, no systemd drop-in is active. (The switches service is only started by D-Bus when the window asks, and it refuses
+any user who has not been set up.) D-Bus and polkit are reloaded, never restarted. Dependencies: `python3`, `python3-pyqt6`,
+`python3-dbus`, `python3-gi`, `polkitd`, `systemd` and a D-Bus system bus; `gamemode` is only recommended, because the
+priority, memory protection and window work without it (only the GameMode registration does nothing); so is
+`python3-pyqt6.qtsvg`, which draws the tray icon from its own file (Qt's SVG plugin is the fallback).
+
+```
+sudo apt install ./norn_0.1.0-1_all.deb
+sudo norn-setup YOURNAME                # enables norn@UID, writes the sysctl file and /etc/gamemode.ini (only if absent or ours)
+sudo norn-setup YOURNAME --game-mode    # the same, and turns the core split and cache split on in /etc/norn.conf
+norn-setup --user                       # as yourself: the watcher service and the systemd drop-ins (copied, marked)
+```
+
+Setup is a command and not a systemd preset because a preset can only enable units, cannot install the per-user drop-ins and
+is applied silently by `preset-all`; a command is explicit, reports what it did and has an exact undo. Setup never overwrites
+a file it did not write (it names it and exits non-zero). `sudo norn-setup --undo` and `norn-setup --user --undo` reverse it
+exactly: services disabled, marked files removed, the game mode lines in `/etc/norn.conf` put back to off. Removing the package
+runs the root undo; purging also removes `/etc/norn.conf` and the `/var/lib/norn/*.switches` files that match the strict
+format. Run `norn-setup --user --undo` before removing the package (a package cannot clean your home directory). Your
+companion list and other settings in `~/.config/norn` are always kept.
+
+Upgrading the package restarts the root services that were running (`norn@UID`, the switches service) after reloading the
+units. A watcher already running in your session keeps the old code until you run `systemctl --user restart norn-watch` or log
+in again: a package never restarts user services by itself.
+
+Switching over from `install.sh`: remove that install first, then install the package. `norn-setup` refuses to run (and
+`--undo` touches nothing) while any file of an `install.sh` installation is still there (`/etc/systemd/system/norn@.service`,
+`/usr/local/sbin/norn`, `~/.config/systemd/user/norn-watch.service`, `~/.local/lib/norn`), says which, and prints the removal
+step; removing or purging the package leaves the shared files alone in that case. `sudo ./install.sh uninstall` also removes
+`/etc/norn.conf`, so the package then installs its own without a prompt. If you kept an edited `/etc/norn.conf` (for example
+with `--game-mode` on), `apt` asks whether to keep your version: answer with keep (`N`) to keep it, and note that `norn-setup`
+only changes a copy that carries the marker line.
+
+```
+sudo ./install.sh uninstall             # from the source folder you installed from
+./install.sh --user uninstall           # as yourself
+sudo apt install ./norn_0.1.0-1_all.deb
+sudo norn-setup YOURNAME && norn-setup --user
+```
+
+### Flatpak
+
+`io.github.marthofdoom.norn` (build: `flatpak-builder` with `packaging/flatpak/io.github.marthofdoom.norn.yml`, KDE runtime
+6.11 and `com.riverbankcomputing.PyQt.BaseApp` 6.11) is **only the window and the tray icon**. It asks for no filesystem or host access of its own
+(the KDE runtime adds a read-only view of `kdeglobals` and talks to `org.kde.KGlobalSettings`, `org.kde.kconfig.notify` and
+`com.canonical.AppMenu.Registrar`) and cannot watch games: that needs the background part from the .deb or `install.sh`. Without it the window says so. With it,
+the window reads what the three tabs show from the watcher's session-bus service `io.github.marthofdoom.norn.Watch` (read-only
+methods, plus two narrow writes: the companion list, and the cache settings or forgetting a game; only the same user may call
+them), and the switches still go to `io.github.marthofdoom.norn.Control` on the system bus. Permissions: Wayland and X11
+fallback, IPC, and talking to the tray watcher and the notification service (the Watch name needs no entry: an app may talk to
+every name under its own id). "Choose executable" uses only the file name from the portal, and "Start in the tray at login"
+uses the Background portal. Not available in the Flatpak: marking Health rows "Intentional".
+
+Security note for the Flatpak: any program that is allowed to talk to the watcher's `io.github.marthofdoom.norn.Watch` service on
+your session bus can read the game list and the process list and can change the companion list and the cache settings. The
+watcher only checks that the caller is the same user; it cannot tell the window from another program of that user. A sandboxed
+app reaches the service only when it is granted the name, but any program that has full session-bus access (every normal,
+unsandboxed program of yours, and Flatpak apps with `--socket=session-bus`) can reach it too.
+
+### install.sh (from the source)
+
 ```
 sudo ./install.sh        # root part; run from your own account, it uses the id sudo gives it
 sudo ./install.sh --game-mode   # the same, and turns game mode on (see below)
@@ -142,7 +214,7 @@ folders named in its `ModOrganizer.ini` (`base_directory`, `%BASE_DIR%`, `Z:` an
 files owned by you are looked at, symlinks are never followed, and at most 600,000 files are used (real modlists have 260,000 to 350,000; for a game over the limit the rest is ignored, logged and shown in the Cache tab). With the
 `cachestat()` system call (Linux 6.5 or newer) it checks which 1 MiB pieces of those files are in the page cache at the start, about 3 minutes
 into the game and when the game exits. Pieces that became cached while the game ran are remembered with a score and a note whether
-they were needed in the first 3 minutes. A piece that was cached at the first scan and is not in the profile is taken as a probable early read and starts with a lower score (0.4, own mark in the profile), but only after a cold start (under 25% of the game's pieces cached at the first scan), at most as many as the preload budget or 20% of the profile cap allows (smaller files first, then shallower paths), and it is dropped after 3 launches unless it is seen used.
+they were needed in the first 3 minutes. A piece that was cached at the first scan and is not in the profile is taken as a probable early read and starts with a lower score (0.4, own mark in the profile), but only after a cold start (under 25% of the game's pieces cached at the first scan; measured against the pieces in the profile, or without a profile against the smaller of the candidate pieces and RAM), at most as many as the preload budget or 20% of the profile cap allows (smaller files first, then shallower paths), and it is dropped after 3 launches in which it was observed unused (not cached at the first scan, not preloaded, not skipped); seeing it in the first scan again on a cold start resets its age. Preload order: confirmed early pieces, probable early pieces, then by score. The Cache tab shows guessed pieces apart from the learned size.
 The child process starts as soon as the game (or its Mod Organizer 2) is seen, but the first scan still takes a while on a big modlist: pieces the game read before that scan finished are only guessed that way. Where Mod Organizer 2 opened first, the scan made then is the baseline. Files written during the session (saves, logs, caches) are not learned; a file whose size or modification time
 changed is dropped from the profile. If `cachestat()` is missing or blocked the feature switches itself off and says why.
 
@@ -271,7 +343,7 @@ is kept, and so is everything else in `~/.config/norn` (the health marks, the la
 `python3 -m unittest discover -s tests` runs without root or cgroups; `tests/run_all.sh` runs the test
 modules in parallel (under a minute; `tests/bench_scan.py` times one scan of many small files and is run by hand). The cache tests use generated files and fake `/proc`, pressure, `cachestat()` and resctrl trees, plus one real `cachestat()`/read-ahead check on a temp file that is skipped where the kernel or filesystem cannot do it. The switches service is tested on a private `dbus-daemon` started by the test
 (with stand-ins for polkit and systemd, never the real system bus) and is skipped without `python3-dbus`,
-`python3-gi` and `dbus-daemon`. `tests/gui_smoke.py` checks
+`python3-gi` and `dbus-daemon`. The Watch service and the window in Flatpak mode are tested on a private session bus with a fake watcher and a fake Background portal; `norn-setup` is tested against a fake root. `tests/gui_smoke.py` checks
 the window headless (`QT_QPA_PLATFORM=offscreen`) and needs PyQt6.
 
 ## Credits

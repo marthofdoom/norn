@@ -39,6 +39,7 @@ PROBABLE_ENTRY_BYTES = 120      # saved size of one profile entry, for the cap o
 PROBABLE_CAP_SHARE = 0.20       # probable chunks per session are at most this share of the profile cap
 UNUSED = 0.5                    # factor for an observed chunk the game did not load
 SCORE_FLOOR = 0.3               # below this a chunk is dropped: two unused observations from the start
+WITH_SHARE = 0.25               # a "with preload" measurement needs at least this share of min(budget, what the profile wanted)
 BUCKETS = 5                     # one bucket in five is held back each launch: 20%
 FINAL_SCAN_S = 60               # after the game exits the final scan may run this long
 IO_SAMPLE_S = 10                # seconds between samples of the storage wait and the game's memory
@@ -59,7 +60,7 @@ HISTORY = 8
 SYSCALL_CACHESTAT = 451         # one number for every architecture (the unified syscall table, Linux 6.5)
 SYSCALL_IOPRIO_SET = {"x86_64": 251, "aarch64": 30, "riscv64": 30, "i686": 289, "i386": 289, "ppc64le": 273,
                       "ppc64": 273, "s390x": 282, "armv7l": 314}
-KEY_RE = re.compile(r"^[A-Za-z0-9._+-]{1,120}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\Z")
 
 
 def log(msg):
@@ -91,11 +92,15 @@ def load_settings(path=None):
 def save_settings(d, path=None):
     path = path or settings_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"enabled": bool(d.get("enabled", True)), "limit_gib": d.get("limit_gib")}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    f, tmp = gp.temp_writer(path)
+    try:
+        with f:
+            json.dump({"enabled": bool(d.get("enabled", True)), "limit_gib": d.get("limit_gib")}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        gp.drop(tmp)
+        raise
 
 
 def cache_dir():
@@ -118,19 +123,16 @@ def ensure_dir(d):
 def write_private(path, data):
     """Atomic write, mode 0600, fsynced."""
     ensure_dir(os.path.dirname(path))
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    f, tmp = gp.temp_writer(path, "wb")                 # mkstemp: unique name, mode 0600
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            fd = -1
+        with f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+    except BaseException:
+        gp.drop(tmp)
+        raise
 
 
 def paths(key, d=None):
@@ -292,8 +294,9 @@ def summary(key, name, prof):
                     "read_bytes": mean_stat(prof["stats"][k], "read_bytes")}
     waits = [w for w in prof["waits"] if w.get("frac") is not None]
     last = waits[-1] if waits else None
+    guessed = sum(1 for e in prof["files"].values() for v in e["c"].values() if v[1] >= PROBABLE)
     return {"v": VERSION, "key": key, "name": name, "sessions": prof["sessions"], "chunks": chunk_total(prof),
-            "profile_bytes": chunk_total(prof) * CHUNK, "last_preload": prof["last_preload"], "hit_rate": rate,
+            "profile_bytes": (chunk_total(prof) - guessed) * CHUNK, "probable_bytes": guessed * CHUNK, "last_preload": prof["last_preload"], "hit_rate": rate,
             "hit_sessions": n, "capped": bool(prof.get("capped")), "budget_scale": scale, "budget_reasons": why, "stats": stats,
             "wait": last, "verdict": verdict(last["frac"]) if last else None, "updated": time.time()}
 
@@ -670,7 +673,8 @@ def snapshot(sysobj, roots, tick=None, cap=MAX_FILES, keep=(), stats=None, ref=N
     """({path: (size, mtime_ns)}, {path: set of cached chunks}, capped, files seen), streamed so a modlist of 350,000 files
     costs little memory: info holds only the files named in keep (the profile), cached only files with cached chunks.
     With ref (the first scan) cached holds only chunks that were not cached there and are not in ignore: nothing else is
-    ever looked at, because a chunk that was cached at the start tells nothing about the game. names interns the paths
+    ever looked at, because a chunk that was cached at the start tells nothing about the game. ignore also applies to the
+    first scan itself, when it is taken again after a switch to another profile (our own earlier preload is not "cached before"). names interns the paths
     (one string per file for the whole session). With since, out["fresh"] gets the files modified at or after that time."""
     info, cached, state, n = {}, {}, {}, 0
     fresh = set()
@@ -689,8 +693,8 @@ def snapshot(sysobj, roots, tick=None, cap=MAX_FILES, keep=(), stats=None, ref=N
             c = cached_chunks(sysobj, fd, size)
             if ref is not None and c:
                 c = c - ref.get(p, frozenset()) if p in ref else c
-                if ignore and c:
-                    c = {i for i in c if (p, i) not in ignore}
+            if ignore and c:
+                c = {i for i in c if (p, i) not in ignore}
             if c:
                 cached[p] = shared(c)
             if p in keep:
@@ -725,8 +729,9 @@ def wait_sentence(w):
     if not w or w.get("first3_some") is None:
         return NOT_YET
     span = w.get("first3_s") or 0
-    part = "the first 3 minutes" if span >= 170 else "the first %d s" % span
-    out = "waited on storage for %.0f s of %s" % (w["first3_some"], part)
+    if span < 170:          # the game ended before the 3 minute scan: the first part is the whole session
+        return "waited on storage for %.0f s of the whole session (it ran %d s, under 3 minutes)" % (w["first3_some"], span)
+    out = "waited on storage for %.0f s of the first 3 minutes" % w["first3_some"]
     if w.get("session_some") is not None:
         out += " and %.0f s in the whole session" % w["session_some"]
     return out
@@ -743,6 +748,8 @@ def format_row(s):
                              " - " + VERDICT_TEXT[v] if v in VERDICT_TEXT else "")]
     detail.append("That wait covers everything in the measured group (other programs there, and the preloader's own "
                   "reads), nothing is subtracted.")
+    if wt and wt.get("first3_some") is not None and (wt.get("first3_s") or 0) < 170:
+        detail.append("The last session ran under 3 minutes, so the first-3-minutes numbers cover the whole session.")
     if rate is not None:
         detail.append("The hit rate is an upper estimate: the kernel also reads ahead beside what the game asks for, so some "
                       "held-back pieces count as used that the game never needed.")
@@ -752,7 +759,8 @@ def format_row(s):
         detail.append("The preload budget is halved: %s." % r)
     return {
         "name": str(s.get("name", "?")) + (" (over the file limit)" if s.get("capped") else ""), "key": s.get("key", ""),
-        "sessions": str(s.get("sessions", 0)), "profile": gp.fmt(s.get("profile_bytes", 0)),
+        "sessions": str(s.get("sessions", 0)),
+        "profile": gp.fmt(s.get("profile_bytes", 0)) + (" + %s guessed" % gp.fmt(s["probable_bytes"]) if s.get("probable_bytes") else ""),
         "last": NOT_YET if not lp else "%s, %s, %s" % (gp.fmt(lp.get("bytes", 0)), when(lp.get("at")), lp.get("why", "?")),
         "hit": NOT_YET if rate is None else "up to %d%% (%d sessions)" % (rate * 100, s.get("hit_sessions", 0)),
         "faults": pair((st.get("with") or {}).get("majflt"), (st.get("without") or {}).get("majflt"), lambda x: "{:,.0f}".format(x)),
@@ -1017,15 +1025,15 @@ def prune(prof, info):
 
 
 def preload_order(prof, hold=True):
-    """[(path, chunk, size_of_file)] best first: chunks seen in the first 3 minutes, then by score; the held-back
-    bucket is left out."""
+    """[(path, chunk, size_of_file)] best first: chunks confirmed in the first 3 minutes, then probable early chunks
+    (guessed from a cold start, not yet confirmed), then the rest; each group by score. The held-back bucket is left out."""
     held = held_bucket(prof) if hold and prof["sessions"] > 0 else None
     rows = []
     for p, e in prof["files"].items():
         for i, (score, early) in e["c"].items():
             if held is not None and bucket(prof["salt"], p, i) == held:
                 continue
-            rows.append((early != 1, -score, p, i, e["s"]))
+            rows.append((0 if early == 1 else (1 if early >= PROBABLE else 2), -score, p, i, e["s"]))
     rows.sort()
     return [(p, i, s) for _e, _s, p, i, s in rows]
 
@@ -1044,7 +1052,7 @@ def file_stat(p):
         return None
 
 
-def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None, probable_cap=1 << 40):
+def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None, probable_cap=1 << 40, cold=None):
     """Fold one session into the profile. s1 and s2 hold only chunks that were not cached at the first scan s0 (see
     snapshot); stat(path) gives (size, mtime_ns) of a file that is not in info.
     Chunks we did not observe (cached at the start, or preloaded by us) keep their score: their state says nothing about
@@ -1052,8 +1060,13 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
     game loaded them and are halved when it did not, and drop below SCORE_FLOOR. New chunks that became cached start at
     SCORE_START; chunks already cached at the start that are not in the profile are probable early reads (the scan may have
     come after the game began reading) and start lower, at SCORE_PROBABLE, with their own mark: at most probable_cap of them
-    per session (smaller files first, then shallower paths, then path order), never above their start score unless seen used,
-    and dropped after PROBABLE_LAUNCHES launches without being seen used. probable_cap 0 adds none (a warm start)."""
+    per session (smaller files first, then shallower paths, then path order), never above their start score unless seen used.
+    A probable chunk ages (one launch older) only when it was really observed unused: not cached at the first scan, not
+    preloaded, not skipped, and not loaded; it is dropped after PROBABLE_LAUNCHES such launches. Seen in the first scan
+    again on a cold start it starts over (age 0). probable_cap 0 adds none (a warm start); cold defaults to probable_cap > 0."""
+    if cold is None:
+        cold = probable_cap > 0
+
     def meta(p):
         return info.get(p) or (stat(p) if stat else None)
 
@@ -1064,11 +1077,14 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
         a, b = s1.get(p, ()), s2.get(p, ())
         for i, v in list(e["c"].items()):
             if v[1] >= PROBABLE:
-                if not skip(p, i) and (i in a or i in b):
+                if skip(p, i):
+                    if cold and i in s0.get(p, ()):
+                        v[1] = PROBABLE                              # seen in the first scan again: the guess stands
+                elif i in a or i in b:
                     v[0] = min(v[0] + 1.0, SCORE_CAP)               # seen used: an ordinary chunk from now on
                     v[1] = int(early_all or i in a)
                 else:
-                    v[1] += 1
+                    v[1] += 1                                        # observed and not loaded
                     if v[1] - PROBABLE >= PROBABLE_LAUNCHES:
                         del e["c"][i]
                 continue
@@ -1108,6 +1124,17 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
     for _sz, _d, p, i, m in cand[:probable_cap]:
         e = prof["files"].setdefault(p, {"s": m[0], "m": m[1], "c": {}})
         e["c"][i] = [SCORE_PROBABLE, PROBABLE]
+
+
+def start_chunks(prof, s0, candidate_chunks, mem_total):
+    """(cached, total) chunks for the warm-or-cold decision at the first scan. With a profile: its own chunks, how many of
+    them are cached. Without one: everything cached, against the candidate chunks but at most what fits in RAM (a game
+    folder far larger than memory can never look warm)."""
+    if prof["files"]:
+        total = chunk_total(prof)
+        return sum(1 for p, e in prof["files"].items() for i in e["c"] if i in s0.get(p, ())), total
+    total = candidate_chunks if not mem_total else min(candidate_chunks, mem_total // CHUNK)
+    return sum(len(c) for c in s0.values()), total
 
 
 def hit_numbers(prof, held, s0, s1, s2):
@@ -1160,6 +1187,9 @@ class Session:
         self.todo = None
         self.why = ""
         self.cold = True
+        self.allowed0 = 0           # the budget this launch's preload started with
+        self.wanted0 = 0            # the bytes the profile asked to preload
+        self.switched = False       # moved to a Mod Organizer 2 profile after the start: the counters mix two preloads
 
     # events -----------------------------------------------------------------------------------------
     def pump(self, timeout=0):
@@ -1265,7 +1295,7 @@ class Session:
         self.stats0 = {}
         self.names = {}                 # one string per path for the whole session
         self.info0, self.s0, capped, _n = snapshot(self.sys, self.roots, self.tick, keep=self.prof["files"], stats=self.stats0,
-                                                   names=self.names)
+                                                   names=self.names, ignore=self.preloaded)
         self.capped = capped
         self.log("%s: first scan done, %d files with cached parts" % (self.name, len(self.s0)))
         if capped:
@@ -1273,8 +1303,7 @@ class Session:
         dropped = prune(self.prof, self.info0)
         if dropped:
             self.log("%s: %d changed or missing files dropped from the profile" % (self.name, dropped))
-        warm = sum(len(c) for c in self.s0.values())
-        total = self.stats0.get("chunks", 0)
+        warm, total = start_chunks(self.prof, self.s0, self.stats0.get("chunks", 0), self.sys.mem_available()[1])
         self.cold = total == 0 or warm / total < COLD_START
         self.probable_cap = 0
         order = preload_order(self.prof) if self.prof["files"] else []
@@ -1299,6 +1328,7 @@ class Session:
         if self.todo is not None:
             self.end_preload("switched to the Mod Organizer 2 profile")
         self.key, self.roots = res["key"], res["roots"]
+        self.switched = True
         self.begin()
 
     def run_inner(self):
@@ -1333,7 +1363,8 @@ class Session:
         else:
             self.end_preload("not in gaming.slice")
             return
-        self.allowed = int(self.budget() * self.scale)
+        self.allowed = self.allowed0 = int(self.budget() * self.scale)
+        self.wanted0 = sum(max(0, min(CHUNK, size - i * CHUNK)) for _p, i, size in todo)
         self.log("%s: preloading up to %.1f GiB of %d chunks (%s)" % (self.name, self.allowed / 2**30, len(todo), self.prio))
         if self.allowed <= 0:
             self.end_preload("no memory to spare")
@@ -1432,7 +1463,7 @@ class Session:
         fresh = out["fresh"]
         drop = lambda snap: {p: c for p, c in snap.items() if p not in fresh} if fresh else snap
         cap = min(max(self.budget(), 0) // CHUNK, int(PROFILE_CAP * PROBABLE_CAP_SHARE / PROBABLE_ENTRY_BYTES)) if self.cold else 0
-        learn(self.prof, info2, drop(self.s0), drop(s1), drop(s2), self.preloaded, self.skipped, early_all, file_stat, cap)
+        learn(self.prof, info2, drop(self.s0), drop(s1), drop(s2), self.preloaded, self.skipped, early_all, file_stat, cap, self.cold)
         self.prof["sessions"] += 1
         self.prof["capped"] = capped or self.capped
         self.prof["peak"] = max(self.prof.get("peak", 0), self.peak)
@@ -1441,7 +1472,11 @@ class Session:
         delta = self.counter_delta() if not self.first_done else self.c1
         if delta:
             row = {"majflt": delta[0], "read_bytes": delta[1]}
-            self.prof["stats"]["with" if self.loaded > 0 else "without"].append(row)
+            # a row counts as "with" only when at least WITH_SHARE of what could be preloaded (the smaller of the budget and what
+            # the profile wanted) really was, and as "without" only when nothing was; a partial preload says nothing about either
+            side = "without" if self.loaded == 0 else ("with" if self.loaded >= WITH_SHARE * min(self.allowed0, self.wanted0) else None)
+            if side and not self.switched:           # after a switch the counters cover the first profile's preload too
+                self.prof["stats"][side].append(row)
             for k in self.prof["stats"]:
                 self.prof["stats"][k] = self.prof["stats"][k][-HISTORY:]
         # storage wait: some = at least one task waiting, full = all of them; all of gaming.slice (or the game's own
@@ -1531,6 +1566,14 @@ class Child:
     def alive(self):
         return self.proc.poll() is None
 
+    def reap(self):
+        """True once the process has ended; wait() collects it so no zombie is left."""
+        try:
+            self.proc.wait(timeout=0)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
     def close(self):
         try:
             self.proc.stdin.close()
@@ -1556,6 +1599,7 @@ class CacheManager:
         self.probe = probe or cachestat_probe
         self.log = log_fn
         self.seen = {}          # reaper key -> {"ticks", "child", "played", "spent"}
+        self.closing = []       # children told to end; wait()ed for on each update so none stays a zombie
         self.disabled = None
         self.said = set()
 
@@ -1564,7 +1608,21 @@ class CacheManager:
             self.said.add(msg)
             self.log(msg)
 
+    def retire(self, ch):
+        ch.close()
+        self.closing.append(ch)
+
+    def reap(self, wait_s=0):
+        """Collect the children that have ended; after wait_s seconds (at shutdown) give up on the rest."""
+        end = time.monotonic() + wait_s
+        while True:
+            self.closing = [c for c in self.closing if not c.reap()]
+            if not self.closing or time.monotonic() >= end:
+                return
+            time.sleep(0.05)
+
     def update(self, procs, games, launchers=None):
+        self.reap()
         st = self.settings()
         if not st["enabled"]:
             self.stop_all()
@@ -1607,13 +1665,13 @@ class CacheManager:
                     ch.send("play")
                 elif not active and s["played"]:
                     ch.send("exit")
-                    ch.close()
+                    self.retire(ch)
                     s["child"], s["played"] = None, False
         for k in [k for k in self.seen if k not in live]:
             s = self.seen.pop(k)
             if s["child"] is not None:
                 s["child"].send("exit" if s["played"] else "stop")
-                s["child"].close()
+                self.retire(s["child"])
 
     def start(self, pid, appid, mo2, st):
         if self.dry:
@@ -1629,11 +1687,12 @@ class CacheManager:
             ch = s["child"]
             if ch is not None:
                 ch.send("stop")
-                ch.close()
+                self.retire(ch)
         self.seen = {}
 
     def shutdown(self):
         self.stop_all()
+        self.reap(2)
 
 
 def main(argv=None):

@@ -374,6 +374,30 @@ class Icons(Fixture, unittest.TestCase):
         self.assertEqual(app.pixelColor(0, 0).alpha(), 0)             # a tile with cut corners
         self.assertGreater(app.pixelColor(64, 10).alpha(), 0)
 
+    def test_the_tray_icon_is_drawn_from_the_files_with_an_empty_icon_theme(self):
+        from PyQt6.QtGui import QIcon
+        old = (QIcon.themeSearchPaths(), QIcon.themeName())
+        QIcon.setThemeSearchPaths([])
+        QIcon.setThemeName("no-such-theme")
+        try:
+            for light in (0, 255):
+                ic = self.gui.file_icon(self.gui.norn_ui.tray_icon_name(light))
+                self.assertFalse(ic.isNull())
+                for n in (16, 22, 24, 32, 48, 64):
+                    im = ic.pixmap(n, n).toImage()
+                    self.assertEqual((im.width(), im.height()), (n, n))
+                    self.assertTrue(any(im.pixelColor(x, y).alpha() > 0 for x in range(n) for y in range(n)), n)
+                self.assertEqual(sorted(s.width() for s in ic.availableSizes()), [16, 22, 24, 32, 48, 64])
+            w = self.gui.Win(FakeGames(), None, FakeControl(), tray=True)
+            self.assertFalse(w.tray.icon().isNull())                    # the tray itself, with no theme to lean on
+            self.assertEqual(len(w.tray.icon().availableSizes()), 6)
+            w.tray_probe = lambda: True
+            w.quit_app = lambda: None
+            w.quit_all()
+        finally:
+            QIcon.setThemeSearchPaths(old[0])
+            QIcon.setThemeName(old[1])
+
     def test_the_window_and_tray_icons_are_set(self):
         w = self.gui.Win(FakeGames(), None, FakeControl(), tray=True)
         self.assertFalse(w.windowIcon().isNull())

@@ -1,0 +1,22 @@
+.TH NORN-SETUP 1 "December 2026" "norn 0.1.0" "User Commands"
+.SH NAME
+norn\-setup \- turn Norn on or off after the package is installed
+.SH SYNOPSIS
+.B norn\-setup
+.I USER
+[\fB\-\-game\-mode\fR]
+.br
+.B norn\-setup \-\-undo
+.br
+.B norn\-setup \-\-user
+[\fB\-\-undo\fR]
+.SH DESCRIPTION
+Installing the package changes nothing about how the system behaves. As root, \fBnorn\-setup\fR \fIUSER\fR enables
+\fBnorn@UID.service\fR, writes /etc/sysctl.d/90\-norn.conf and /etc/gamemode.ini (only if absent or written by Norn);
+with \fB\-\-game\-mode\fR the core split and cache split are turned on in /etc/norn.conf. As the user,
+\fBnorn\-setup \-\-user\fR enables the watcher and copies the systemd drop-ins into ~/.config/systemd/user.
+.PP
+\fB\-\-undo\fR reverses exactly this. Only files carrying the marker norn\-managed\-file are ever replaced or removed.
+Removing the package does the root part of \fB\-\-undo\fR; run \fBnorn\-setup \-\-user \-\-undo\fR first for your own part.
+.SH SEE ALSO
+.BR norn (1)

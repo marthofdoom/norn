@@ -1,0 +1,215 @@
+#!/bin/bash
+# norn-setup: turns Norn on, or off again, after the package is installed. Installing the package changes nothing about how
+# the system behaves; this does, and only when asked.
+#   sudo norn-setup USER [--game-mode]   root part for USER (a login name or a user id): the system service norn@UID, the
+#                                        sysctl file, /etc/gamemode.ini (only if absent or ours); --game-mode also turns the
+#                                        core split and cache split on in /etc/norn.conf
+#   sudo norn-setup --undo               undo the root part for every user: services, sysctl file, gamemode.ini, game mode lines
+#   norn-setup --user                    your own part (no sudo): the watcher service and the systemd drop-ins
+#   norn-setup --user --undo             undo it
+# Only files carrying MARK are ever replaced or removed; anything else is reported and left alone.
+# Test hooks: ROOT_PREFIX (prepended to /etc, /var and /usr; also lifts the root check), NORN_SHARE, PROC_SWAPS, DRM_DIR.
+set -uo pipefail
+APP_NAME="Norn"
+APP_ID=norn
+MARK=norn-managed-file                  # present in every file this tool writes
+GAME_LINE="# norn-setup: game mode was switched on by norn-setup --game-mode"
+RP=${ROOT_PREFIX:-}
+SHARE=${NORN_SHARE:-$RP/usr/share/norn}
+PROC_SWAPS=${PROC_SWAPS:-/proc/swaps}
+DRM_DIR=${DRM_DIR:-/sys/class/drm}
+FAILED=()
+SKIPPED=()
+warn() { echo "warning: $*" >&2; }
+note() { echo "$*"; }
+die() { echo "error: $*" >&2; exit 1; }
+fail() { FAILED+=("$1"); warn "failed: $1"; }
+run() { local n=$1; shift; "$@" || { fail "$n"; return 1; }; }
+
+directives() { grep -vE '^[[:space:]]*([#;]|$)' "$1"; }
+
+# An install.sh installation and the package must not both be set up: install.sh puts its own helper, units and watcher in
+# /usr/local, /etc/systemd/system and ~/.local. They look for its files (never for a directory: __pycache__ may outlive an
+# uninstall by an older install.sh and is harmless). These say whether its files exist, and the steps to remove it.
+installsh_root() {
+    local f found=()
+    for f in "$RP/etc/systemd/system/$APP_ID@.service" "$RP/etc/systemd/system/$APP_ID-control.service" "$RP/usr/local/sbin/$APP_ID" \
+             "$RP/usr/local/libexec/$APP_ID-control"; do
+        { [ -e "$f" ] || [ -L "$f" ]; } && found+=("$f")
+    done
+    [ ${#found[@]} -eq 0 ] || { printf '%s\n' "${found[@]}"; return 0; }
+    return 1
+}
+installsh_user() {
+    local cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config} f found=()
+    for f in "$cfg/systemd/user/$APP_ID-watch.service" "${HOME:?}/.local/lib/$APP_ID/norn-watch.py" "${HOME:?}/.local/bin/$APP_ID-watch"; do
+        { [ -e "$f" ] || [ -L "$f" ]; } && found+=("$f")
+    done
+    [ ${#found[@]} -eq 0 ] || { printf '%s\n' "${found[@]}"; return 0; }
+    return 1
+}
+refuse_installsh() {     # refuse_installsh WHICH FILES: say what is in the way and how to remove it; exit 1
+    echo "error: an install.sh installation of $APP_NAME is still present:" >&2
+    echo "$2" | sed 's/^/  /' >&2
+    echo "Remove it first, from the source directory it was installed from:" >&2
+    if [ "$1" = root ]; then echo "  sudo ./install.sh uninstall" >&2; else echo "  ./install.sh --user uninstall" >&2; fi
+    echo "then run norn-setup again. Nothing was changed." >&2
+    exit 1
+}
+
+# put_file SRC DEST MODE [dropin]: install, unless DEST exists, differs and was not written by us. With "dropin", an unmarked
+# DEST with the same directives as SRC is replaced by the marked one. Returns 0 only if DEST now holds our file.
+put_file() {
+    local src=$1 dest=$2 mode=$3 kind=${4:-}
+    if [ -e "$dest" ] && ! cmp -s "$src" "$dest" && ! grep -qs "$MARK" "$dest"; then
+        if [ "$kind" = dropin ] && [ "$(directives "$src")" = "$(directives "$dest")" ]; then
+            note "$dest has the same settings as ours; replacing it with the marked copy"
+        else
+            warn "$dest exists and was not written by $APP_NAME; skipped"; SKIPPED+=("$dest"); return 1
+        fi
+    fi
+    if install -D -m "$mode" "$src" "$dest"; then note "installed $dest"; return 0; fi
+    fail "install $dest"; return 1
+}
+remove_file() {      # delete only if we wrote it
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if grep -qs "$MARK" "$1"; then
+        if rm -f "$1"; then note "removed $1"; else fail "remove $1"; fi
+    else warn "$1 was not written by $APP_NAME; left in place"; SKIPPED+=("$1"); fi
+}
+finish() {
+    if [ ${#FAILED[@]} -gt 0 ]; then echo "$APP_NAME: finished WITH PROBLEMS. Failed: $(IFS=,; echo "${FAILED[*]}")" >&2; fi
+    if [ ${#SKIPPED[@]} -gt 0 ]; then echo "$APP_NAME: left alone (not written by $APP_NAME): $(IFS=,; echo "${SKIPPED[*]}")" >&2; fi
+    if [ ${#FAILED[@]} -gt 0 ] || [ ${#SKIPPED[@]} -gt 0 ]; then exit 1; fi
+    note "$1"; exit 0
+}
+amdgpu_card() {      # the number of the amdgpu card with the most VRAM
+    local c n v best=-1 bestn=
+    for c in "$DRM_DIR"/card[0-9]*; do
+        [[ $c =~ card[0-9]+$ ]] || continue
+        [ "$(basename "$(readlink -f "$c/device/driver" 2>/dev/null)")" = amdgpu ] || continue
+        n=${c##*card}; v=$(cat "$c/device/mem_info_vram_total" 2>/dev/null); v=${v:-0}
+        if (( v > best )); then best=$v; bestn=$n; fi
+    done
+    [ -n "$bestn" ] && echo "$bestn"
+}
+need_root() { [ -n "$RP" ] || [ "$EUID" = 0 ] || die "run this with sudo"; }
+
+# set_game_mode FILE on|off: CORE_SPLIT and CACHE_SPLIT in FILE, keeping every other line. "on" adds GAME_LINE, "off" removes it.
+set_game_mode() {
+    local f=$1 v=$2 tmp k
+    tmp=$(mktemp) || { fail "mktemp"; return 1; }
+    cp "$f" "$tmp" || { fail "write $f"; rm -f "$tmp"; return 1; }
+    [ -n "$(tail -c1 "$tmp")" ] && echo >> "$tmp"
+    for k in CORE_SPLIT CACHE_SPLIT; do
+        if grep -q "^$k=" "$tmp"; then sed -i "s/^$k=.*/$k=$v/" "$tmp"; else echo "$k=$v" >> "$tmp"; fi
+    done
+    sed -i "\|^$GAME_LINE\$|d" "$tmp"
+    [ "$v" = on ] && echo "$GAME_LINE" >> "$tmp"
+    # same owner and mode as before: the helper refuses a file that is not root-owned or is writable by others
+    cat "$tmp" > "$f" || fail "write $f"
+    rm -f "$tmp"
+}
+
+root_setup() {
+    need_root
+    local who=$1 uid etc=$RP/etc card tmp found
+    if [[ $who =~ ^[0-9]+$ ]]; then uid=$who; else uid=$(id -u -- "$who" 2>/dev/null) || die "no such user: $who"; fi
+    [ "$uid" != 0 ] || die "give the login name of the user who plays, not root"
+    if found=$(installsh_root); then refuse_installsh root "$found"; fi
+    [ -e "$RP/usr/lib/systemd/system/$APP_ID@.service" ] || die "$APP_NAME is not installed (no $APP_ID@.service)"
+    tmp=$(mktemp) || die "mktemp failed"
+    if grep -qs zram "$PROC_SWAPS"; then cp "$SHARE/90-norn.conf" "$tmp"
+    else sed '/zram/d;/^vm\.\(swappiness\|page-cluster\)/d' "$SHARE/90-norn.conf" > "$tmp"; fi
+    put_file "$tmp" "$etc/sysctl.d/90-$APP_ID.conf" 644 && { [ -n "$RP" ] || run "sysctl" sysctl -q -p "$etc/sysctl.d/90-$APP_ID.conf"; }
+    if card=$(amdgpu_card); then
+        if [ -e "$etc/gamemode.ini" ] && ! grep -qs "$MARK" "$etc/gamemode.ini"; then
+            warn "$etc/gamemode.ini exists and was not written by $APP_NAME; GPU settings skipped"; SKIPPED+=("$etc/gamemode.ini")
+        elif sed "s/@GPU@/$card/" "$SHARE/gamemode-etc.ini.in" > "$tmp"; then put_file "$tmp" "$etc/gamemode.ini" 644
+        else fail "gamemode.ini"; fi
+    else
+        note "no amdgpu card found; $etc/gamemode.ini not written"
+    fi
+    rm -f "$tmp"
+    # /etc/norn.conf belongs to the package (a conffile, everything off). It is created only if it is gone.
+    if [ ! -e "$etc/norn.conf" ] && [ ! -L "$etc/norn.conf" ]; then put_file "$SHARE/norn.conf" "$etc/norn.conf" 644; fi
+    if [ -n "${GAME_MODE:-}" ]; then
+        if grep -qs "$MARK" "$etc/norn.conf"; then
+            set_game_mode "$etc/norn.conf" on && note "game mode on in $etc/norn.conf (CORE_SPLIT, CACHE_SPLIT)"
+        else
+            warn "$etc/norn.conf was not written by $APP_NAME; game mode settings not written"; SKIPPED+=("$etc/norn.conf")
+        fi
+    fi
+    run "enable $APP_ID@$uid" systemctl enable "$APP_ID@$uid.service" \
+        && run "restart $APP_ID@$uid" systemctl restart "$APP_ID@$uid.service"
+    finish "$APP_NAME: root part set up for user id $uid. Now run norn-setup --user as that user."
+}
+
+root_undo() {
+    need_root
+    local etc=$RP/etc u units
+    # next to an install.sh installation the files below may be install.sh's (the sysctl file, gamemode.ini and norn.conf carry
+    # the same marker): they and the shared units are left alone, and so are the enabled instances
+    if installsh_root >/dev/null; then
+        warn "an install.sh installation is present; nothing of it is touched, so nothing is undone here"
+        exit 0
+    fi
+    units=$( { systemctl list-units --all --plain --no-legend "$APP_ID@*.service"
+               systemctl list-unit-files --plain --no-legend "$APP_ID@*.service"; } 2>/dev/null \
+             | grep -oE "$APP_ID@[0-9]+\.service"
+             ls "$etc"/systemd/system/*.wants 2>/dev/null | grep -oE "^$APP_ID@[0-9]+\.service$" )   # also without a running systemd
+    for u in $(echo "$units" | sort -u); do
+        { systemctl disable --now "$u" || systemctl disable "$u"; } 2>/dev/null && note "disabled $u"
+    done
+    remove_file "$etc/sysctl.d/90-$APP_ID.conf"
+    remove_file "$etc/gamemode.ini"
+    if grep -qsx -- "$GAME_LINE" "$etc/norn.conf" && grep -qs "$MARK" "$etc/norn.conf"; then
+        set_game_mode "$etc/norn.conf" off && note "game mode back off in $etc/norn.conf"
+    fi
+    finish "$APP_NAME: root part undone. Swap and reclaim settings revert at the next boot."
+}
+
+DROPINS="gaming.slice.d session.slice.d app-steam@.service.d app-.service.d"
+
+user_setup() {
+    [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
+    local cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config}/systemd/user d f found
+    if found=$(installsh_user); then refuse_installsh user "$found"; fi
+    for d in $DROPINS; do
+        for f in "$SHARE/user/$d"/*.conf; do put_file "$f" "$cfg/$d/$(basename "$f")" 644 dropin; done
+    done
+    run "daemon-reload" systemctl --user daemon-reload \
+        && run "enable watcher" systemctl --user enable "$APP_ID-watch.service" \
+        && run "restart watcher" systemctl --user restart "$APP_ID-watch.service"
+    finish "$APP_NAME: your part is set up. Memory protection also needs the root part (sudo norn-setup USER)."
+}
+
+user_undo() {
+    [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
+    local cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config}/systemd/user d f
+    if installsh_user >/dev/null; then
+        warn "an install.sh installation is present; nothing of it is touched, so nothing is undone here"
+        exit 0
+    fi
+    { systemctl --user disable --now "$APP_ID-watch.service" || systemctl --user disable "$APP_ID-watch.service"; } 2>/dev/null
+    for d in $DROPINS; do
+        for f in "$SHARE/user/$d"/*.conf; do remove_file "$cfg/$d/$(basename "$f")"; done
+        rmdir "${cfg:?}/${d:?}" 2>/dev/null
+    done
+    f=${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/io.github.marthofdoom.norn.desktop         # "Start in the tray at login"
+    [ -e "$f" ] && [ ! -L "$f" ] && grep -qs "$MARK" "$f" && rm -f "$f" && note "removed $f"
+    run "daemon-reload" systemctl --user daemon-reload
+    finish "$APP_NAME: your part is undone. Your companion list in ${XDG_CONFIG_HOME:-$HOME/.config}/$APP_ID was kept."
+}
+
+usage() { sed -n '2,/^# Only files/p' "$0" | sed 's/^# \{0,1\}//;$d'; }
+
+case "${1:-}" in
+    -h|--help|"") usage; [ -n "${1:-}" ]; exit $? ;;
+    --version) echo "norn-setup $(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$SHARE/../../libexec/norn/norn_version.py" 2>/dev/null)"; exit 0 ;;
+    --undo) root_undo ;;
+    --user) case "${2:-}" in "") user_setup;; --undo) user_undo;; *) die "unknown argument: $2";; esac ;;
+    -*) die "unknown option: $1" ;;
+    *) case "${2:-}" in "") ;; --game-mode) GAME_MODE=1;; *) die "unknown argument: $2";; esac
+       root_setup "$1" ;;
+esac

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Norn
+Comment=See what gets gaming priority and manage companion apps
+Exec=norn
+Icon=io.github.marthofdoom.norn
+StartupWMClass=norn
+Terminal=false
+Categories=Game;

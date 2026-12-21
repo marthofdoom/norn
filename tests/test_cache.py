@@ -494,6 +494,15 @@ class Scanning(Base):
         _i, diff, _c, _n = nc.snapshot(self.sys, [self.root], ref={self.root + "/a.bin": frozenset({1}), self.root + "/b.bin": frozenset({0, 1, 2})})
         self.assertEqual({os.path.basename(p): c for p, c in diff.items()}, {"a.bin": {3}})      # only what was not cached at the start
 
+    def test_a_rescan_after_a_profile_switch_leaves_out_our_own_preloaded_chunks(self):
+        self.make("a.bin", 5 * MIB)
+        self.cache_chunks("a.bin", [0, 1, 2, 3])
+        a = self.root + "/a.bin"
+        _i, cached, _c, _n = nc.snapshot(self.sys, [self.root], ignore={(a, 1), (a, 2)})      # what the first preload read ahead
+        self.assertEqual({os.path.basename(p): c for p, c in cached.items()}, {"a.bin": {0, 3}})
+        _i, cached, _c, _n = nc.snapshot(self.sys, [self.root], ignore={(a, i) for i in range(4)})
+        self.assertEqual(cached, {})
+
     def test_cap_is_applied_in_name_order_and_reported(self):
         for i in range(10):
             self.make("f%02d" % i, 10)
@@ -633,11 +642,43 @@ class Learning(Base):
         Budget.prep_profile(self, chunks=20)
         self.sys.tree = [11]
         self.sys.counters = {11: (5, 50)}
-        self.session([(10, "play"), (300, "exit")]).run()
+        self.session([(10, "play"), (300, "exit")], limit=40 * MIB).run()      # 20 of 40 MiB: at least a quarter
         prof = nc.load_profile("steam-1", self.cdir)
         self.assertEqual(len(prof["stats"]["with"]), 1)
         row = nc.format_row(nc.summaries(self.cdir)[0])
         self.assertEqual(row["faults"], "0 / not yet")
+
+    def test_a_partial_preload_is_filed_under_neither_with_nor_without(self):
+        p = Budget.prep_profile(self, chunks=100)
+        self.sys.cache[os.stat(p).st_ino] = set(range(10, 100))                # 90 of the 100 wanted chunks are cached already
+        self.sys.tree = [11]
+        self.sys.counters = {11: (5, 50)}
+        self.session([(10, "play"), (300, "exit")]).run()                       # 10 MiB loaded: under a quarter of what was wanted
+        prof = nc.load_profile("steam-1", self.cdir)
+        self.assertEqual((prof["stats"]["with"], prof["stats"]["without"]), ([], []))
+
+    def test_a_session_that_switched_to_an_mo2_profile_records_no_row(self):
+        self.make("data.bin", 20 * MIB)
+        self.sys.tree = [11]
+        self.sys.counters = {11: (5, 50)}
+        s = self.session([(5, "mo2 200"), (10, "play"), (300, "exit")])
+        s.resolver = lambda pid: {"key": "steam-1-mo2", "roots": [self.root]}
+        s.run()
+        self.assertTrue(s.switched)
+        for key in ("steam-1", "steam-1-mo2"):
+            prof = nc.load_profile(key, self.cdir)
+            self.assertEqual((prof["stats"]["with"], prof["stats"]["without"]), ([], []), key)
+        self.sys.counters = {11: (5, 50)}
+        self.session([(10, "play"), (300, "exit")], key="steam-2").run()          # the same without a switch: one row
+        self.assertEqual(len(nc.load_profile("steam-2", self.cdir)["stats"]["without"]), 1)
+
+    def test_a_small_profile_fully_preloaded_counts_as_with(self):
+        Budget.prep_profile(self, chunks=20)                                    # 20 MiB wanted, 16 GiB of budget: the rule is min()
+        self.sys.tree = [11]
+        self.sys.counters = {11: (5, 50)}
+        self.session([(10, "play"), (300, "exit")]).run()
+        prof = nc.load_profile("steam-1", self.cdir)
+        self.assertEqual(len(prof["stats"]["with"]), 1)
 
     def test_forget_removes_everything_and_blocks_a_running_session_from_saving(self):
         self.make("data.bin", 10 * MIB)
@@ -925,6 +966,12 @@ class Manager(Base):
         def close(self):
             self.closed = True
 
+        reaped = False
+
+        def reap(self):
+            self.reaped = self.dead or self.reaped
+            return self.reaped
+
     def setUp(self):
         super().setUp()
         self.children, self.adopted, self.out = [], [], []
@@ -972,6 +1019,17 @@ class Manager(Base):
         self.assertEqual(self.children[0].lines, ["play", "exit"])
         self.ticks(3, games=[])
         self.assertEqual(len(self.children), 1)
+
+    def test_a_child_that_was_told_to_exit_is_waited_for_once_it_ends(self):
+        self.reaper()
+        self.ticks(2, games=[100])
+        self.ticks(1, games=[])
+        c = self.children[0]
+        self.assertEqual(self.mgr.closing, [c])                          # still running: kept, not forgotten
+        c.dead = True
+        self.ticks(1, games=[])
+        self.assertEqual(self.mgr.closing, [])                           # ended: collected
+        self.assertTrue(c.reaped)
 
     def test_the_game_ending_by_the_reaper_vanishing(self):
         self.reaper()
@@ -1321,15 +1379,54 @@ class Review(Base):
         self.assertEqual(sorted(prof["files"]), sorted([p[1], p[2]]))          # smallest first, shallower path before deeper
         self.assertIn(p[1], prof["files"])
         self.assertEqual(prof["files"][p[1]]["c"][0], [nc.SCORE_PROBABLE, nc.PROBABLE])
-        for n in range(nc.PROBABLE_LAUNCHES - 1):
-            nc.learn(prof, info, s0, {}, {}, set(), set(), probable_cap=0)
+        for n in range(nc.PROBABLE_LAUNCHES * 2):                                # cached at the start, or preloaded, or skipped: it does not age
+            nc.learn(prof, info, s0, {}, {}, set(), set(), probable_cap=0, cold=False)
+            nc.learn(prof, info, {}, {}, {}, {(p[1], 0), (p[2], 0)}, set(), probable_cap=0)
+            nc.learn(prof, info, {}, {}, {}, set(), {(p[1], 0), (p[2], 0)}, probable_cap=0)
+            self.assertEqual(prof["files"][p[1]]["c"][0][1], nc.PROBABLE)
+        for n in range(nc.PROBABLE_LAUNCHES - 1):                                # really observed and not loaded
+            nc.learn(prof, info, {}, {}, {}, set(), set(), probable_cap=0)
             self.assertIn(p[1], prof["files"])
-        nc.learn(prof, info, s0, {}, {}, set(), set(), probable_cap=0)
-        self.assertEqual(prof["files"], {})                                      # three launches never seen used: gone
+            self.assertEqual(prof["files"][p[1]]["c"][0][1], nc.PROBABLE + n + 1)
+        nc.learn(prof, info, s0, {}, {}, set(), set(), probable_cap=0, cold=True)  # cold and in the first scan again: starts over
+        self.assertEqual(prof["files"][p[1]]["c"][0][1], nc.PROBABLE)
+        for n in range(nc.PROBABLE_LAUNCHES):
+            nc.learn(prof, info, {}, {}, {}, set(), set(), probable_cap=0)
+        self.assertEqual(prof["files"], {})                                      # three observed launches unused: gone
         nc.learn(prof, info, s0, {}, {}, set(), set(), probable_cap=1)
         nc.learn(prof, info, {}, {p[1]: {0}}, {p[1]: {0}}, set(), set(), probable_cap=0)   # cold and loaded later: seen used
         self.assertEqual(prof["files"][p[1]]["c"][0][1], 1)
         self.assertGreater(prof["files"][p[1]]["c"][0][0], nc.SCORE_PROBABLE)
+
+    def test_preload_order_confirmed_then_probable_then_the_rest(self):
+        prof = nc.empty_profile()
+        prof["files"]["/g/a"] = {"s": 5 << 20, "m": 1, "c": {0: [2.9, False], 1: [0.4, nc.PROBABLE], 2: [1.0, 1], 3: [0.5, 1],
+                                                          4: [0.45, nc.PROBABLE + 1], 5: [0.6, False]}}
+        self.assertEqual([i for _p, i, _s in nc.preload_order(prof)], [2, 3, 4, 1, 0, 5])
+
+    def test_start_temperature_is_measured_against_the_profiles_own_chunks(self):
+        prof = nc.empty_profile()
+        prof["files"]["/g/a"] = {"s": 4 << 20, "m": 1, "c": {0: [1.0, False], 1: [1.0, False]}}
+        s0 = {"/g/a": {0}, "/g/other": set(range(50))}
+        self.assertEqual(nc.start_chunks(prof, s0, 100000, 64 * GIB), (1, 2))        # not 51 of 100,000
+        none = nc.empty_profile()
+        self.assertEqual(nc.start_chunks(none, s0, 100000, 16 * GIB), (51, 16 * 1024))  # candidates capped at what fits in RAM
+        self.assertEqual(nc.start_chunks(none, s0, 100, 16 * GIB), (51, 100))
+        self.assertEqual(nc.start_chunks(none, s0, 100, None), (51, 100))
+
+    def test_the_summary_and_row_keep_guesses_apart_from_the_learned_size(self):
+        prof = nc.empty_profile()
+        prof["sessions"] = 2
+        prof["files"]["/g/a"] = {"s": 4 << 20, "m": 1, "c": {0: [1.0, False], 1: [0.4, nc.PROBABLE], 2: [0.4, nc.PROBABLE]}}
+        r = nc.format_row(nc.summary("steam-1", "Example Game", prof))
+        self.assertEqual(r["profile"], "1 MiB + 2 MiB guessed")
+
+    def test_a_short_session_says_whole_session(self):
+        w = {"first3_some": 4.2, "first3_s": 90, "session_some": 4.2}
+        self.assertIn("of the whole session", nc.wait_sentence(w))
+        self.assertNotIn("first 3 minutes", nc.wait_sentence(w))
+        w = {"first3_some": 4.2, "first3_s": 178, "session_some": 9.0}
+        self.assertIn("first 3 minutes and 9 s in the whole session", nc.wait_sentence(w))
 
     def test_a_warm_start_adds_nothing_from_the_first_scan(self):
         self.make("data.bin", 40 * MIB)

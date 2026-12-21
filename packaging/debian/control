@@ -1,0 +1,27 @@
+Source: norn
+Section: utils
+Priority: optional
+Maintainer: marthofdoom <42224588+marthofdoom@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), dh-python, python3, desktop-file-utils, appstream
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/marthofdoom/norn
+
+Package: norn
+Architecture: all
+Depends: ${misc:Depends}, ${python3:Depends}, python3, python3-pyqt6, python3-dbus, python3-gi, polkitd, systemd,
+ default-dbus-system-bus | dbus-system-bus
+Recommends: gamemode, python3-pyqt6.qtsvg
+Description: game priority companion for GameMode: services, window and tray
+ Norn gives games on a Linux desktop first call on memory, CPU and video
+ memory, and lets you list companion apps (a sim dashboard, an overlay tool)
+ that should be treated like the game. It works with Feral GameMode and does
+ not replace it. Unofficial: not affiliated with Feral Interactive.
+ .
+ The package contains a root service (norn@UID), a small root D-Bus service for
+ the switches in the window, a per-user watcher, and the window (norn).
+ Installing it changes nothing: run "sudo norn-setup USER" and then
+ "norn-setup --user" to turn it on, and the same commands with --undo to turn
+ it off again.
+ .
+ Early version: nothing has been tested with a real game.

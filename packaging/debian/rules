@@ -1,0 +1,57 @@
+#!/usr/bin/make -f
+# Builds the Norn package from the upstream tree (debian/ is copied in by packaging/build-deb.sh).
+D = debian/norn
+LIBEXEC = $(D)/usr/libexec/norn
+UNITS = $(D)/usr/lib/systemd
+
+%:
+	dh $@ --with python3
+
+override_dh_auto_build:
+
+override_dh_auto_test:
+	desktop-file-validate debian/io.github.marthofdoom.norn.desktop
+	appstreamcli validate --no-net packaging/io.github.marthofdoom.norn.metainfo.xml
+
+override_dh_auto_install:
+	install -d $(LIBEXEC)
+	install -m 644 src/norn_*.py $(LIBEXEC)/
+	install -m 755 src/norn-gui.py src/norn-watch.py $(LIBEXEC)/
+	install -m 755 root/norn root/norn-control $(LIBEXEC)/
+	install -D -m 755 packaging/norn-setup $(D)/usr/bin/norn-setup
+	printf '#!/bin/sh\nexec /usr/bin/python3 /usr/libexec/norn/norn-gui.py "$$@"\n' | install -m 755 /dev/stdin $(D)/usr/bin/norn
+	# system units, with the installed paths
+	install -D -m 644 root/norn-control.service $(UNITS)/system/norn-control.service
+	sed -i 's|/usr/local/libexec/norn-control|/usr/libexec/norn/norn-control|' $(UNITS)/system/norn-control.service
+	install -D -m 644 root/norn@.service $(UNITS)/system/norn@.service
+	sed -i 's|/usr/local/sbin/norn|/usr/libexec/norn/norn|' $(UNITS)/system/norn@.service
+	install -D -m 644 user/norn-watch.service $(UNITS)/user/norn-watch.service
+	sed -i 's|%h/.local/bin/norn-watch|/usr/libexec/norn/norn-watch.py|' $(UNITS)/user/norn-watch.service
+	# D-Bus and polkit
+	install -D -m 644 root/io.github.marthofdoom.norn.Control.conf $(D)/usr/share/dbus-1/system.d/io.github.marthofdoom.norn.Control.conf
+	install -D -m 644 root/io.github.marthofdoom.norn.Control.service $(D)/usr/share/dbus-1/system-services/io.github.marthofdoom.norn.Control.service
+	install -D -m 644 root/io.github.marthofdoom.norn.policy $(D)/usr/share/polkit-1/actions/io.github.marthofdoom.norn.policy
+	# data used by norn-setup; the per-user drop-ins are copied by "norn-setup --user", never active on their own
+	install -D -m 644 root/90-norn.conf $(D)/usr/share/norn/90-norn.conf
+	install -D -m 644 root/gamemode-etc.ini.in $(D)/usr/share/norn/gamemode-etc.ini.in
+	install -D -m 644 root/norn.conf $(D)/usr/share/norn/norn.conf
+	for d in gaming.slice.d session.slice.d app-steam@.service.d app-.service.d; do \
+	  for f in user/$$d/*.conf; do install -D -m 644 $$f $(D)/usr/share/norn/user/$$d/$$(basename $$f); done; done
+	install -D -m 644 root/norn.conf $(D)/etc/norn.conf
+	# desktop, metainfo, icons
+	install -D -m 644 debian/io.github.marthofdoom.norn.desktop $(D)/usr/share/applications/io.github.marthofdoom.norn.desktop
+	install -D -m 644 packaging/io.github.marthofdoom.norn.metainfo.xml $(D)/usr/share/metainfo/io.github.marthofdoom.norn.metainfo.xml
+	for i in io.github.marthofdoom.norn io.github.marthofdoom.norn-tray-dark io.github.marthofdoom.norn-tray-light; do \
+	  install -D -m 644 assets/$$i.svg $(D)/usr/share/icons/hicolor/scalable/apps/$$i.svg; done
+
+# no unit is enabled or started by the package: norn-setup does that
+override_dh_installsystemd:
+
+override_dh_installsystemduser:
+
+override_dh_fixperms:
+	dh_fixperms
+	chmod 644 $(LIBEXEC)/norn_*.py
+
+override_dh_python3:
+	dh_python3 /usr/libexec/norn

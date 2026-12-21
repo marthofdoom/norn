@@ -91,6 +91,13 @@ class Rows(HealthBase):
         r = self.row("services")
         self.assertEqual(r["status"], nh.ATTENTION)
         self.assertIn("install.sh", r["todo"])
+        was, nh.packaged = nh.packaged, lambda: True                                                  # from the .deb: norn-setup, never install.sh
+        try:
+            r = self.row("services")
+            self.assertIn("norn-setup", r["todo"])
+            self.assertNotIn("install.sh", r["todo"])
+        finally:
+            nh.packaged = was
 
     def test_gamemode(self):
         self.assertEqual(self.row("gamemode")["status"], nh.ATTENTION)               # not in the group

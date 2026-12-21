@@ -6,17 +6,20 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from PyQt6.QtCore import QEvent, QEventLoop, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
-from PyQt6.QtGui import QAction, QIcon  # noqa: E402
+from PyQt6.QtCore import QEvent, QEventLoop, QObject, QSize, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
+from PyQt6.QtGui import QAction, QIcon, QPainter, QPixmap  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QMenu, QSystemTrayIcon, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,  # noqa: E402
                              QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QTabWidget, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget)
 import norn_cache  # noqa: E402
 import norn_common as gp  # noqa: E402
+import norn_data  # noqa: E402
 import norn_health  # noqa: E402
+import norn_portal  # noqa: E402
 import norn_switches  # noqa: E402
 import norn_ui  # noqa: E402
+from norn_version import VERSION  # noqa: E402
 
 REFRESH_MS = 2000
 TRAY_REFRESH_MS = 15000     # while hidden in the tray: only the game names for the tooltip
@@ -38,6 +41,11 @@ ACTIVE_COLUMNS = ("Name", "PID", "Source", "GameMode", "Nice", "CPU weight", "OO
 GAME_MODE_NOTE = "Which jobs, how many cores and how much cache are set in /etc/norn.conf."
 HEALTH_NOTE = "Read-only: nothing here changes a setting."
 HEALTH_COLUMNS = ("Item", "Status", "Found", "What to do", "Intentional")
+MISSING_TEXT = ("Norn's background part is missing, so there is nothing to show here yet. This Flatpak is only the window: "
+                "the part that watches games and keeps their priority comes with the Norn .deb package (then run "
+                "norn-setup, as described in its README) or with install.sh from the Norn source. Once it runs, this window "
+                "fills in by itself.")
+FLATPAK_INTENTIONAL = "Marking rows intentional is not available in the Flatpak."
 NOTE = ("Disabled or removed apps are unregistered from GameMode but stay in gaming.slice until they restart. "
         "Changes are picked up by the watcher within 3 seconds.")
 
@@ -49,16 +57,16 @@ class Worker(QObject):
     light = pyqtSignal()                        # just the names of the running games (tray tooltip)
     light_ready = pyqtSignal(object)
 
-    def __init__(self, collector):
+    def __init__(self, data):
         super().__init__()
-        self.collector = collector
+        self.data = data
         self.request.connect(self.run)
         self.light.connect(self.run_light)
 
     @pyqtSlot()
     def run_light(self):
         try:
-            names = list(self.collector.active_games())
+            names = list(self.data.active_games())
         except Exception:
             names = None
         self.light_ready.emit(names)
@@ -66,7 +74,11 @@ class Worker(QObject):
     @pyqtSlot(int)
     def run(self, generation):
         try:
-            d = self.collector.collect()
+            d = self.data.games()
+        except norn_data.WatchMissing:
+            d = {"missing": True}
+        except norn_data.DataError as e:
+            d = {"error": e.text}
         except Exception as e:
             d = {"error": repr(e)}
         self.ready.emit(generation, d)
@@ -77,15 +89,17 @@ class HealthWorker(QObject):
     request = pyqtSignal()
     ready = pyqtSignal(object)
 
-    def __init__(self, health):
+    def __init__(self, data):
         super().__init__()
-        self.health = health
+        self.data = data
         self.request.connect(self.run)
 
     @pyqtSlot()
     def run(self):
         try:
-            rows = self.health.collect()
+            rows = self.data.health()
+        except norn_data.WatchMissing:
+            rows = [norn_health.row("missing", "Background part", norn_health.NA, "Not running", MISSING_TEXT)]
         except Exception as e:
             rows = [norn_health.row("error", "Health check", norn_health.NA, "Check failed: %r" % (e,))]
         self.ready.emit(rows)
@@ -146,21 +160,24 @@ class CacheWorker(QObject):
     request = pyqtSignal()
     ready = pyqtSignal(object)
 
-    def __init__(self):
+    def __init__(self, data):
         super().__init__()
+        self.data = data
         self.request.connect(self.run)
 
     @pyqtSlot()
     def run(self):
         try:
-            d = {"rows": norn_cache.summaries(), "avail": norn_cache.cachestat_probe(), "settings": norn_cache.load_settings()}
+            d = self.data.cache()
+        except norn_data.WatchMissing:
+            d = {"rows": [], "avail": "", "settings": {"enabled": False, "limit_gib": None}, "missing": True}
         except Exception as e:
-            d = {"rows": [], "avail": "could not read: %r" % (e,), "settings": norn_cache.load_settings()}
+            d = {"rows": [], "avail": "could not read: %r" % (e,), "settings": {"enabled": False, "limit_gib": None}}
         self.ready.emit(d)
 
 
 class PickerDialog(QDialog):
-    def __init__(self, parent, scan=gp.scan, prefill="", hint=""):
+    def __init__(self, parent, entries, prefill="", hint=""):
         super().__init__(parent)
         self.keep = False       # "Keep typed name" was pressed
         self.setWindowTitle("Pick a running process")
@@ -168,16 +185,8 @@ class PickerDialog(QDialog):
         self.search = QLineEdit(placeholderText="Filter", clearButtonEnabled=True)
         self.view = QTreeWidget(rootIsDecorated=False, uniformRowHeights=True)
         self.view.setHeaderLabels(["Name", "Match"])
-        seen = set()
-        procs = scan()
-        own = gp.ancestors(procs, os.getpid())
-        for pid, p in sorted(procs.items()):
-            if not p.exe or pid in own or gp.is_protected(p):
-                continue
-            name, match = gp.suggest(p)
-            if match and match not in seen:
-                seen.add(match)
-                self.view.addTopLevelItem(QTreeWidgetItem([name, match]))
+        for name, match in entries:
+            self.view.addTopLevelItem(QTreeWidgetItem([name, match]))
         self.view.sortItems(0, Qt.SortOrder.AscendingOrder)
         self.view.setColumnWidth(0, 220)
         self.view.header().setSectionResizeMode(1, self.view.header().ResizeMode.Stretch)
@@ -228,6 +237,37 @@ def load_icon(name):
     return ic
 
 
+def file_icon(name, sizes=norn_ui.TRAY_SIZES):
+    """A QIcon made of pixmaps drawn from the program's own SVG at each size, or a null icon when no file draws. Used for the
+    tray, which must not depend on the icon theme (a stale theme cache gives a blank icon)."""
+    ic = QIcon()
+    for p in norn_ui.tray_icon_files(name, __file__):
+        for n in sizes:
+            pm = render_svg(p, n)
+            if pm is not None and not pm.isNull():
+                ic.addPixmap(pm)
+        if not ic.isNull():
+            break
+    return ic
+
+
+def render_svg(path, n):
+    try:
+        from PyQt6.QtSvg import QSvgRenderer
+    except ImportError:
+        pm = QIcon(path).pixmap(QSize(n, n))                       # Qt's SVG icon plugin
+        return pm if not pm.isNull() else None
+    r = QSvgRenderer(path)
+    if not r.isValid():
+        return None
+    pm = QPixmap(n, n)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    r.render(painter)
+    painter.end()
+    return pm
+
+
 class SingleInstance(QObject):
     """One window per user: a second start asks the first to show itself. The socket lives in a 0700 directory of
     the runtime directory and is user-only; a stale socket (nobody answers) is replaced."""
@@ -274,8 +314,11 @@ class SingleInstance(QObject):
 
 
 class Win(QMainWindow):
-    def __init__(self, collector=None, health=None, control=None, tray=None):
+    def __init__(self, collector=None, health=None, control=None, tray=None, data=None, flatpak=None):
         super().__init__()
+        self.flatpak = norn_ui.in_flatpak() if flatpak is None else flatpak
+        self.data = data or (norn_data.WatchData() if self.flatpak else norn_data.DirectData(collector, health))
+        self.missing = False                    # the watcher's service did not answer
         self.tray_probe = tray_available
         self.tray = None
         self.single = None                      # the SingleInstance, set by main
@@ -283,23 +326,22 @@ class Win(QMainWindow):
         self.ui = norn_ui.load_ui()
         self.setWindowTitle(gp.APP_NAME)
         self.resize(980, 700)
-        self.comps, self.cstat = gp.load()
+        self.comps, self.cstat = self.data.initial_companions()
         self.busy = False
-        self.scan = gp.scan     # used on the UI thread only for the typed-add hint
         self.generation = 0     # bumped on every config change; results collected before it are dropped
         self.timer = QTimer(self)
         self.timer.setInterval(REFRESH_MS)
         self.timer.timeout.connect(self.refresh)
 
         self.thread = QThread(self)
-        self.worker = Worker(collector or gp.Collector())
+        self.worker = Worker(self.data)
         self.worker.moveToThread(self.thread)
         self.worker.ready.connect(self.apply)
         self.worker.light_ready.connect(self.apply_light)
         self.thread.start()
         self.light_busy = False
         self.hthread = QThread(self)
-        self.hworker = HealthWorker(health or norn_health.Health())
+        self.hworker = HealthWorker(self.data)
         self.hworker.moveToThread(self.hthread)
         self.hworker.ready.connect(self.apply_health)
         self.hthread.start()
@@ -389,6 +431,7 @@ class Win(QMainWindow):
         self.logout_timer.setInterval(LOGOUT_WAIT_S * 1000)
         self.logout_timer.timeout.connect(self.cancel_quit)
         self.was_visible = False
+        self.sync_comp_controls()               # a Flatpak window waits for the host's list before it allows an edit
         self.tray_timer.start()                 # always: the tray may appear after Norn starts (login race)
         if self.tray_probe() if tray is None else tray:
             self.build_tray()
@@ -398,7 +441,7 @@ class Win(QMainWindow):
     def build_cache(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        self.cworker2 = CacheWorker()
+        self.cworker2 = CacheWorker(self.data)
         self.cthread2 = QThread(self)
         self.cworker2.moveToThread(self.cthread2)
         self.cworker2.ready.connect(self.apply_cache)
@@ -467,13 +510,17 @@ class Win(QMainWindow):
         self.cache_busy = False
         self.cache_data = d
         st = d["settings"]
+        gone = bool(d.get("missing"))
+        for w in (self.cache_cb, self.cache_mode, self.cache_limit):
+            w.setEnabled(not gone)
         self.cache_cb.setChecked(st["enabled"])
         fixed = st["limit_gib"] is not None
         self.cache_mode.setCurrentIndex(1 if fixed else 0)
-        self.cache_limit.setEnabled(fixed)
+        self.cache_limit.setEnabled(fixed and not gone)
         if fixed and not self.cache_limit.hasFocus():
             self.cache_limit.setValue(st["limit_gib"])
-        self.cache_msg.setText("Switched off here: %s." % d["avail"] if d["avail"] else self.cache_note)
+        self.cache_msg.setText(MISSING_TEXT if gone else
+                               "Switched off here: %s." % d["avail"] if d["avail"] else self.cache_note)
         keep = self.cache_view.currentItem().data(0, Qt.ItemDataRole.UserRole) if self.cache_view.currentItem() else None
         self.cache_view.setUpdatesEnabled(False)
         self.cache_view.clear()
@@ -515,11 +562,11 @@ class Win(QMainWindow):
         fixed = self.cache_mode.currentIndex() == 1
         self.cache_limit.setEnabled(fixed)
         try:
-            norn_cache.save_settings({"enabled": self.cache_cb.isChecked(),
-                                      "limit_gib": round(self.cache_limit.value(), 1) if fixed else None})
+            self.data.set_cache({"settings": {"enabled": self.cache_cb.isChecked(),
+                                              "limit_gib": round(self.cache_limit.value(), 1) if fixed else None}})
             self.cache_note = ""
-        except OSError as e:
-            self.cache_note = "Could not save: %s" % e
+        except norn_data.DataError as e:
+            self.cache_note = MISSING_TEXT if e.kind == "missing" else "Could not save: %s" % e.text
         self.cache_msg.setText(self.cache_note)
 
     def on_forget(self):
@@ -528,7 +575,12 @@ class Win(QMainWindow):
             return
         key = it.data(0, Qt.ItemDataRole.UserRole)
         name = it.text(0)
-        norn_cache.forget(key)
+        try:
+            self.data.set_cache({"forget": key})
+        except norn_data.DataError as e:
+            self.cache_note = MISSING_TEXT if e.kind == "missing" else "Could not forget: %s" % e.text
+            self.cache_msg.setText(self.cache_note)
+            return
         self.cache_note = "Forgot what was learned for %s." % name
         self.cache_msg.setText(self.cache_note)
         self.refresh_cache()
@@ -619,7 +671,9 @@ class Win(QMainWindow):
 
     def tray_icon(self):
         light = QApplication.palette().windowText().color().lightness()
-        return load_icon(norn_ui.tray_icon_name(light))
+        name = norn_ui.tray_icon_name(light)
+        ic = file_icon(name)
+        return ic if not ic.isNull() else load_icon(name)
 
     def build_tray(self):
         self.tray = QSystemTrayIcon(self.tray_icon(), self)
@@ -753,7 +807,7 @@ class Win(QMainWindow):
 
     # ---- "Start in the tray at login" ---------------------------------------------------
     def render_autostart(self):
-        state = norn_ui.autostart_state()
+        state = norn_ui.autostart_state(self.ui if self.flatpak else None)
         for w in (self.autostart_cb, getattr(self, "tray_autostart", None)):
             if w is not None:
                 w.setChecked(state == "on")
@@ -762,10 +816,35 @@ class Win(QMainWindow):
                              if state == "foreign" else "")
 
     def on_autostart(self, checked):
+        if self.flatpak:
+            self.autostart_portal(checked)
+            return
         err = norn_ui.set_autostart(checked, os.path.abspath(__file__))
         self.render_autostart()
         if err:
             self.set_note(err)
+
+    def autostart_portal(self, checked):
+        """In a Flatpak the Background portal keeps the autostart entry; the answer says whether it was done."""
+        if getattr(self, "portal", None) is None:
+            self.portal = norn_portal.Background(self)
+            self.portal.done.connect(self.portal_done)
+        for w in (self.autostart_cb, getattr(self, "tray_autostart", None)):
+            if w is not None:
+                w.setEnabled(False)
+        self.portal_want = checked
+        self.portal.request(checked, [norn_ui.FLATPAK_COMMAND, "--tray"], "Start Norn in the tray at login")
+
+    @pyqtSlot(bool, str)
+    def portal_done(self, ok, text):
+        if ok:
+            self.ui["autostart"] = bool(self.portal_want)
+            try:
+                norn_ui.save_ui(self.ui)
+            except OSError:
+                pass
+        self.render_autostart()
+        self.set_note("" if ok else "Could not change the autostart entry: %s" % text)
 
     def build_health(self):
         w = QWidget()
@@ -797,14 +876,14 @@ class Win(QMainWindow):
     def apply_health(self, rows):
         self.health_busy = False
         self.health_btn.setEnabled(True)
-        self.health_label.setText(HEALTH_NOTE)
+        self.health_label.setText(HEALTH_NOTE + (" " + FLATPAK_INTENTIONAL if self.flatpak else ""))
         self.health_rows = rows
         self.health.blockSignals(True)
         self.health.clear()
         for r in rows:
             it = QTreeWidgetItem([r["item"], r["status"], r["found"], r["todo"], ""])
             it.setData(0, Qt.ItemDataRole.UserRole, r["id"])
-            if r["status"] in (norn_health.ATTENTION, norn_health.INTENTIONAL):
+            if r["status"] in (norn_health.ATTENTION, norn_health.INTENTIONAL) and not self.flatpak:
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 it.setCheckState(4, Qt.CheckState.Checked if r.get("marked") else Qt.CheckState.Unchecked)
             self.health.addTopLevelItem(it)
@@ -929,6 +1008,10 @@ class Win(QMainWindow):
         self.busy = False
         if generation != self.generation:
             return          # collected before the last save; the next refresh will be current
+        self.set_missing("missing" in d)
+        if "missing" in d:
+            self.status.setText(MISSING_TEXT)
+            return
         if "error" in d:
             self.status.setText("Could not read status: " + d["error"])
             return
@@ -959,14 +1042,44 @@ class Win(QMainWindow):
             self.active.resizeColumnToContents(i)
         self.active.header().setSectionResizeMode(0, self.active.header().ResizeMode.Stretch)
         self.active.setUpdatesEnabled(True)
+        first = self.cstat == "pending"
         if d["cstat"] == "corrupt":
             self.set_note("The companion list file is unreadable; it will be kept as .bad when you change the list.")
-        elif d["cstat"] == "ok" and d["comps"] != self.comps:
-            self.comps = d["comps"]
+        if first or (d["cstat"] == "ok" and d["comps"] != self.comps):
+            self.comps = d["comps"]                          # the host's list, whatever it says ("missing": none yet)
             self.rebuild_comps()
+        self.cstat = d["cstat"]                              # every good answer counts, so a new user can add the first one
+        if first:
+            self.sync_comp_controls()
+            if d["cstat"] != "corrupt":
+                self.set_note()
         self.show_running(d["running"], d.get("similar"))
 
     # ---- companion list -----------------------------------------------------------------
+    def set_missing(self, gone):
+        """No watcher service to talk to (Flatpak without the background part): the list cannot be edited."""
+        if gone == self.missing:
+            return
+        self.missing = gone
+        self.sync_comp_controls()
+
+    def comp_locked(self):
+        """The list cannot be edited: no watcher, or (Flatpak) the host's list has not arrived yet, in which case saving
+        would overwrite it with an empty one."""
+        return self.missing or self.cstat == "pending"
+
+    def sync_comp_controls(self):
+        locked = self.comp_locked()
+        for w in (self.list, self.entry, self.remove_btn):
+            w.setEnabled(not locked)
+        for b in self.findChildren(QPushButton):
+            if b.text() in ("Pick running process...", "Choose executable...", "Add"):
+                b.setEnabled(not locked)
+        if not locked:
+            self.remove_btn.setEnabled(bool(self.comps))
+        elif not self.missing:
+            self.set_note("Waiting for the companion list from the background part; editing is off until it arrives.")
+
     def set_note(self, extra=""):
         self.note.setText((extra + "\n" if extra else "") + NOTE)
 
@@ -995,13 +1108,16 @@ class Win(QMainWindow):
         self.remove_btn.setEnabled(bool(self.comps))
 
     def persist(self):
+        if self.cstat == "pending" and not self.missing:
+            self.set_note("The companion list has not arrived yet; nothing was saved.")
+            return
         self.generation += 1
         try:
-            gp.save(self.comps)
+            self.data.set_companions(self.comps)
             self.cstat = "ok"
             self.set_note()
-        except OSError as e:
-            self.set_note("Could not save: %s" % e)
+        except norn_data.DataError as e:
+            self.set_note(MISSING_TEXT if e.kind == "missing" else "Could not save: %s" % e.text)
 
     def on_item_changed(self, it, col):
         if col == 0:
@@ -1021,6 +1137,9 @@ class Win(QMainWindow):
         name, match = name.strip(), match.strip()
         if not match:
             return
+        if self.cstat == "pending" and not self.missing:
+            self.set_note("The companion list has not arrived yet; try again in a moment.")
+            return
         if gp.is_interpreter(match):
             self.set_note("%s only names a program that runs other programs, so it would match every app that uses "
                           "it. Pick the app's own file or script instead." % match)
@@ -1037,9 +1156,13 @@ class Win(QMainWindow):
         if not t:
             return
         if "/" not in t and not gp.is_interpreter(t):
-            procs = self.scan()
-            if not any(gp.matches(t, p) for p in procs.values()) and gp.similar(t, procs):
-                dlg = PickerDialog(self, lambda: procs, prefill=t, hint=(
+            try:
+                hint = self.data.similar(t)
+                entries = self.data.processes() if not hint["exact"] and hint["similar"] else []
+            except norn_data.DataError:
+                hint, entries = {"exact": True}, []             # no hint: add what was typed
+            if not hint["exact"] and hint["similar"]:
+                dlg = PickerDialog(self, entries, prefill=t, hint=(
                     "Nothing running is called exactly \"%s\". Choose the program, or keep the typed name." % t))
                 if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
@@ -1051,24 +1174,36 @@ class Win(QMainWindow):
         self.entry.clear()
 
     def on_pick(self, *_):
-        dlg = PickerDialog(self)
+        try:
+            entries = self.data.processes()
+        except norn_data.DataError as e:
+            self.set_note(MISSING_TEXT if e.kind == "missing" else "Could not list the running programs: %s" % e.text)
+            return
+        dlg = PickerDialog(self, entries)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen():
             self.add_companion(*dlg.chosen())
 
     def on_file(self, *_):
         path, _f = QFileDialog.getOpenFileName(self, "Choose an executable")
         if path:
-            self.add_companion(gp.base(path), gp.base(path) if path.lower().endswith(".exe") else path)
+            # in a Flatpak the path is the sandbox's view (a portal copy); only the file name means anything on the host
+            self.add_companion(gp.base(path), gp.base(path) if self.flatpak or path.lower().endswith(".exe") else path)
 
 
 def main():
+    if "--version" in sys.argv[1:]:
+        print("%s %s" % (gp.APP_ID, VERSION))
+        return 0
     args = [a for a in sys.argv if a != "--tray"]
     tray_start = len(args) != len(sys.argv)
     app = QApplication(args)
     app.setApplicationName(gp.APP_ID)
+    app.setApplicationVersion(VERSION)
     app.setApplicationDisplayName(gp.APP_NAME)
     app.setDesktopFileName(norn_ui.DESKTOP_ID)           # Wayland: the window gets the icon of this desktop file
     app.setWindowIcon(load_icon(norn_ui.DESKTOP_ID))
+    if not norn_ui.in_flatpak():
+        norn_ui.refresh_autostart(os.path.abspath(__file__))    # an entry from an older version gets the lines KDE needs
     one = SingleInstance()
     if one.other_running(raise_it=not tray_start):
         return 0

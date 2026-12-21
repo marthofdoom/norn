@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- norn-managed-file -->
+<component type="desktop-application">
+  <id>io.github.marthofdoom.norn</id>
+  <name>Norn</name>
+  <summary>Game priority companion for GameMode: window, tray and companion apps</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.marthofdoom">
+    <name>marthofdoom</name>
+  </developer>
+  <description>
+    <p>
+      Norn gives games on a Linux desktop first call on memory, CPU and video memory, and lets you list companion apps
+      (a sim dashboard, an overlay tool) that should be treated like the game. It works with Feral GameMode and does not
+      replace it. Unofficial: not affiliated with or endorsed by Feral Interactive.
+    </p>
+    <p>
+      This window shows what is in the gaming group, the state of the services, the game mode switches, a read-only health
+      check and what the RAM cache has learned for each game. It needs Norn's background part (the Norn .deb package or
+      install.sh), which does the watching; the Flatpak is only the window and the tray icon.
+    </p>
+    <p>
+      Early version: nothing has been tested with a real game yet.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.marthofdoom.norn.desktop</launchable>
+  <url type="homepage">https://github.com/marthofdoom/norn</url>
+  <url type="bugtracker">https://github.com/marthofdoom/norn/issues</url>
+  <url type="vcs-browser">https://github.com/marthofdoom/norn</url>
+  <provides>
+    <binary>norn</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-21">
+      <description>
+        <p>First release: priority for games and companion apps, game mode switches, health check, RAM cache per game,
+        tray icon.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -6,5 +6,5 @@ Exec=@BINDIR@/norn-gui
 Icon=io.github.marthofdoom.norn
 StartupWMClass=norn
 Terminal=false
-Categories=Game;Settings;
+Categories=Game;
 # norn-managed-file

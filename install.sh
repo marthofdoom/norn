@@ -282,6 +282,9 @@ user_uninstall() {
     quiet_remove "${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/$APP_REV.desktop"     # "Start in the tray at login"
     remove_file "$bin/norn-watch"; remove_file "$bin/norn-gui"
     for f in src/*.py; do remove_file "$lib/$(basename "$f")"; done
+    # Python's byte-code of our own modules (only files named like them), then the directories if nothing else is in them
+    for f in src/*.py; do b=$(basename "$f" .py); rm -f "${lib:?}/__pycache__/${b//-/_}".*.pyc "${lib:?}/__pycache__/$b".*.pyc; done
+    rmdir "${lib:?}/__pycache__" 2>/dev/null
     rmdir "${lib:?}" 2>/dev/null
     run "daemon-reload" systemctl --user daemon-reload
     finish "$APP_NAME: removed. Your companion list in ${XDG_CONFIG_HOME:-$HOME/.config}/$APP_ID was kept."

@@ -1,0 +1,8 @@
+norn (0.1.0-1) unstable; urgency=medium
+
+  * Initial release: priority for games and companion apps, game mode
+    switches, health check, RAM cache per game, tray icon.
+  * Installing the package changes nothing; "sudo norn-setup USER" and
+    "norn-setup --user" turn it on.
+
+ -- marthofdoom <42224588+marthofdoom@users.noreply.github.com>  Mon, 21 Dec 2026 12:00:00 +0000

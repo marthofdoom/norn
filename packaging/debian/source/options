@@ -1,0 +1,2 @@
+# the upstream tree carries no debian/ and no build products
+extend-diff-ignore = "(^|/)(\.git|__pycache__)(/|$)"

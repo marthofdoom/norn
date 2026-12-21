@@ -9,6 +9,7 @@ import re
 import stat
 import struct
 import subprocess
+import tempfile
 import time
 
 APP_NAME = "Norn"          # display name; the one place it is set in Python code
@@ -56,19 +57,37 @@ def load(path=None):
         return [], "corrupt"
 
 
+def temp_writer(path, mode="w", encoding="utf-8"):
+    """(file object, name) for a temporary file next to path with a name no other thread or process uses (mkstemp); the caller
+    writes, then os.replace()s it, or calls drop() on failure."""
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp", dir=os.path.dirname(path) or ".")
+    return os.fdopen(fd, mode, encoding=None if "b" in mode else encoding), tmp
+
+
+def drop(tmp):
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+
+
 def save(companions, path=None):
     """Atomic save. A file that cannot be parsed is first renamed to <path>.bad, never overwritten."""
     path = path or config_path()
     if load(path)[1] == "corrupt":
         os.replace(path, path + ".bad")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"companions": companions}, f, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    f, tmp = temp_writer(path)
+    try:
+        with f:
+            json.dump({"companions": companions}, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        drop(tmp)
+        raise
 
 
 # ---- /proc ----------------------------------------------------------------------------------
@@ -647,8 +666,9 @@ class Collector:
     """Gathers everything the window shows. Safe to call from a worker thread; keep one per thread.
     The scan/cgroup/service/gamemode hooks are plain attributes so tests can replace them."""
 
-    def __init__(self, names=None):
+    def __init__(self, names=None, bus_factory=None):
         self.bus = None
+        self.bus_factory = bus_factory
         self.svc = (0, None, None)
         self.names = names or GameNames()
         self.scan = scan
@@ -660,7 +680,7 @@ class Collector:
         """(active, registered pids, client count) or (None, ...) when D-Bus is unavailable."""
         try:
             if self.bus is None:
-                self.bus = session_bus()
+                self.bus = (self.bus_factory or session_bus)()
             if not gm_has_owner(self.bus):
                 return False, set(), 0
             pids = {int(g[0]) for g in gm_call(self.bus, "ListGames", "", ())}

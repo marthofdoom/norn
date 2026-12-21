@@ -337,9 +337,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--once", action="store_true", help="run one pass and exit")
     ap.add_argument("--dry-run", action="store_true", help="print intended actions, change nothing")
+    ap.add_argument("--no-service", action="store_true", help="do not offer the Watch service on the session bus")
     a = ap.parse_args()
     w = Watcher(a.dry_run)
     w.recover()
+    service = None
+    if not (a.once or a.dry_run or a.no_service):
+        try:
+            import norn_service
+            service = norn_service.Service()
+            problem = service.start()
+            if problem:
+                log("Watch service not available: %s" % problem)
+        except Exception as e:           # a window that reads directly does not need it
+            log("Watch service not available: %r" % (e,))
     signal.signal(signal.SIGTERM, lambda *_: setattr(w, "stop", True))
     signal.signal(signal.SIGINT, lambda *_: setattr(w, "stop", True))
     while not w.stop:
@@ -353,6 +364,8 @@ def main():
             if w.stop:
                 break
             time.sleep(0.25)
+    if service is not None:
+        service.stop()
     w.shutdown()
     return 0
 

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    # new unit files first, then the D-Bus policy and polkit action: reload, never restart
+    systemctl daemon-reload || true
+    deb-systemd-invoke reload dbus.service || true
+    if systemctl is-active --quiet polkit.service 2>/dev/null; then deb-systemd-invoke reload polkit.service || true; fi
+    # after an upgrade: running instances and the switches service load the new code (nothing is started that was not running)
+    if [ -n "$2" ]; then
+        deb-systemd-invoke try-restart 'norn@*.service' norn-control.service || true
+        echo "norn: the root service was restarted. A watcher already running in a login session keeps the old code until you run"
+        echo "norn:   systemctl --user restart norn-watch"
+        echo "norn: (or log in again); a package never restarts your user services."
+    fi
+fi
+#DEBHELPER#
+exit 0

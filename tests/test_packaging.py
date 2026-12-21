@@ -1,0 +1,115 @@
+"""The packaging files agree with each other: one version everywhere, units point at programs the package installs, the
+metainfo and desktop file validate where the tools exist, the Flatpak asks for what it should and nothing more."""
+import os
+import re
+import shutil
+import subprocess
+import unittest
+
+import _path
+from norn_version import VERSION
+
+R = _path.ROOT
+
+
+def read(*p):
+    with open(os.path.join(R, *p)) as f:
+        return f.read()
+
+
+class Versions(unittest.TestCase):
+    def test_one_version_everywhere(self):
+        self.assertRegex(VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertTrue(read("packaging/debian/changelog").startswith("norn (%s-1) " % VERSION))
+        self.assertRegex(read("packaging/io.github.marthofdoom.norn.metainfo.xml"), r'<release version="%s"' % re.escape(VERSION))
+        self.assertIn("tag: v%s" % VERSION, read("packaging/flatpak/io.github.marthofdoom.norn.yml"))
+        self.assertIn("## %s" % VERSION, read("CHANGELOG.md"))
+        self.assertIn("norn.1", read("packaging/debian/norn.manpages"))
+        self.assertIn('norn %s' % VERSION, read("packaging/debian/norn.1"))
+
+
+class Debian(unittest.TestCase):
+    def test_rules_install_what_the_units_run(self):
+        rules = read("packaging/debian/rules")
+        units = {"root/norn@.service": "/usr/libexec/norn/norn", "root/norn-control.service": "/usr/libexec/norn/norn-control",
+                 "user/norn-watch.service": "/usr/libexec/norn/norn-watch.py"}
+        for src, target in units.items():
+            self.assertIn(target, rules, src)
+            self.assertIn("ExecStart=", read(src))
+        for prog in ("root/norn", "root/norn-control", "src/norn-gui.py", "src/norn-watch.py"):
+            self.assertIn(prog, rules)
+        self.assertIn("override_dh_installsystemd:", rules)               # nothing is enabled by installing
+        self.assertIn("override_dh_installsystemduser:", rules)
+
+    def test_control_file(self):
+        c = read("packaging/debian/control")
+        self.assertIn("Architecture: all", c)
+        self.assertIn("debhelper-compat (= 13)", c)
+        for dep in ("python3-pyqt6", "python3-dbus", "python3-gi", "polkitd"):
+            self.assertIn(dep, c)
+        self.assertEqual(read("packaging/debian/source/format").strip(), "3.0 (quilt)")
+
+    def test_maintainer_scripts_never_restart_dbus(self):
+        for f in ("norn.postinst", "norn.prerm", "norn.postrm"):
+            t = read("packaging/debian/" + f)
+            self.assertNotRegex(t, r"restart[^\n]*dbus|dbus[^\n]*restart", f)
+            subprocess.run(["sh", "-n", os.path.join(R, "packaging/debian", f)], check=True)
+
+    def test_prerm_undoes_only_on_remove_and_upgrades_reload_units_first(self):
+        t = read("packaging/debian/norn.prerm")
+        self.assertRegex(t, r"\n    remove\)")
+        body = t.split("case", 1)[1]                                   # past the comment
+        self.assertNotIn("deconfigure", body)
+        self.assertNotIn("upgrade", body)
+        post = read("packaging/debian/norn.postinst")
+        self.assertLess(post.index("daemon-reload"), post.index("try-restart"))
+        self.assertIn("systemctl --user restart norn-watch", post)
+        self.assertIn("daemon-reload", read("packaging/debian/norn.postrm"))
+        self.assertIn("install.sh", read("packaging/debian/norn.postrm"))
+
+    def test_maintainer_email_is_the_noreply_address(self):
+        for f in ("control", "changelog"):
+            emails = set(re.findall(r"<([^>]+@[^>]+)>", read("packaging/debian/" + f)))
+            self.assertEqual(emails, {"42224588+marthofdoom@users.noreply.github.com"}, f)
+
+
+class Flatpak(unittest.TestCase):
+    def test_permissions_are_the_short_list(self):
+        t = read("packaging/flatpak/io.github.marthofdoom.norn.yml")
+        args = re.findall(r"^  - (--\S+)", t, re.M)
+        self.assertEqual(sorted(args), sorted([
+            "--socket=wayland", "--socket=fallback-x11", "--share=ipc",
+            "--talk-name=org.kde.StatusNotifierWatcher", "--talk-name=org.freedesktop.Notifications",
+            "--system-talk-name=io.github.marthofdoom.norn.Control"]))
+        self.assertNotIn("--filesystem", t)
+        self.assertNotIn("--device", t)
+        self.assertIn("app-id: io.github.marthofdoom.norn", t)
+
+    def test_every_module_the_window_imports_is_installed(self):
+        t = read("packaging/flatpak/io.github.marthofdoom.norn.yml")
+        mods = set(re.findall(r"^import (norn_\w+)|^from (norn_\w+) import", read("src/norn-gui.py"), re.M))
+        names = {a or b for a, b in mods}
+        for n in names:
+            self.assertIn("src/%s.py" % n, t, n)
+        for n in list(names):                                   # and what those import
+            for m in re.findall(r"^import (norn_\w+)|^from (norn_\w+) import", read("src/%s.py" % n), re.M):
+                self.assertIn("src/%s.py" % (m[0] or m[1]), t, n)
+
+
+class Validators(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("appstreamcli"), "appstreamcli missing")
+    def test_metainfo(self):
+        r = subprocess.run(["appstreamcli", "validate", "--no-net", os.path.join(R, "packaging/io.github.marthofdoom.norn.metainfo.xml")],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipUnless(shutil.which("desktop-file-validate"), "desktop-file-validate missing")
+    def test_desktop_files(self):
+        for f in ("user/io.github.marthofdoom.norn.desktop", "packaging/debian/io.github.marthofdoom.norn.desktop"):
+            r = subprocess.run(["desktop-file-validate", os.path.join(R, f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f + r.stdout + r.stderr)
+            self.assertEqual(r.stdout.strip(), "", f)
+
+
+if __name__ == "__main__":
+    unittest.main()

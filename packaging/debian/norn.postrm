@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+MARK=norn-managed-file
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        deb-systemd-invoke reload dbus.service || true
+        if systemctl is-active --quiet polkit.service 2>/dev/null; then deb-systemd-invoke reload polkit.service || true; fi
+    fi
+fi
+# next to an install.sh installation the shared files (sysctl file, gamemode.ini, norn.conf, the switches) may be its own
+installsh=
+for f in /etc/systemd/system/norn@.service /etc/systemd/system/norn-control.service /usr/local/sbin/norn \
+         /usr/local/libexec/norn-control; do
+    if [ -e "$f" ] || [ -L "$f" ]; then installsh=1; fi
+done
+if [ "$1" = purge ] && [ -n "$installsh" ]; then
+    echo "norn: an install.sh installation is present; its files are left alone"
+elif [ "$1" = purge ]; then
+    # what norn-control stored: only files in its strict format, then the directory if empty
+    for f in /var/lib/norn/[0-9]*.switches; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        if [ -n "$(cat "$f")" ] && ! grep -qvE '^(CORE_SPLIT|CACHE_SPLIT|PAUSE)=(on|off)$' "$f"; then rm -f "$f"; fi
+    done
+    for f in /var/lib/norn/[0-9]*.switches.tmp[0-9]*; do
+        [ -f "$f" ] && [ ! -L "$f" ] && rm -f "$f"
+    done
+    rmdir /var/lib/norn 2>/dev/null || true
+    # a copy norn-setup made after dpkg dropped its record; the conffile itself is removed by dpkg
+    for f in /etc/norn.conf /etc/sysctl.d/90-norn.conf /etc/gamemode.ini; do
+        if [ -f "$f" ] && [ ! -L "$f" ] && grep -qs "$MARK" "$f"; then rm -f "$f"; fi
+    done
+fi
+#DEBHELPER#
+exit 0

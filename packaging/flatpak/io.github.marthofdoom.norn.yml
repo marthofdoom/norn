@@ -1,0 +1,57 @@
+# norn-managed-file
+# Norn window and tray as a Flatpak. This is only the window: the part that watches games (the watcher) and the root
+# service come from the .deb or install.sh and are reached over D-Bus. Version: src/norn_version.py (packaging/bump-version.sh).
+app-id: io.github.marthofdoom.norn
+# KDE runtime 6.11 with the PyQt BaseApp 6.11 (com.riverbankcomputing.PyQt.BaseApp, maintained on Flathub): the current pair
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+base: com.riverbankcomputing.PyQt.BaseApp
+base-version: '6.11'
+command: norn
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # the watcher's service io.github.marthofdoom.norn.Watch needs no entry: Flatpak lets an app talk to its own app id and
+  # to every name under it by default (flatpak-builder-lint flags an explicit talk-name for it as unnecessary)
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.freedesktop.Notifications
+  # the root switches service (system bus)
+  - --system-talk-name=io.github.marthofdoom.norn.Control
+cleanup-commands:
+  - /app/cleanup-BaseApp.sh
+  # the base app also carries QtWebEngine and QtPdf, which Norn does not use (200 MB)
+  - rm -rf /app/lib/x86_64-linux-gnu/libQt6WebEngine* /app/lib/x86_64-linux-gnu/libQt6Pdf* /app/lib/x86_64-linux-gnu/libQt6WebView* /app/lib/libexec /app/resources /app/translations /app/qtwebengine_dictionaries /app/lib/python3.13/site-packages/PyQt6/QtWebEngine* /app/lib/python3.13/site-packages/PyQt6/QtPdf* /app/lib/python3.13/site-packages/PyQt6/QtWebChannel* /app/lib/python3.13/site-packages/PyQt6/QtWebSockets* /app/lib/python3.13/site-packages/PyQt6/QtWebView*
+modules:
+  - name: dbus-python
+    buildsystem: meson
+    config-opts:
+      - -Dtests=disabled
+      - -Ddoc=disabled
+    sources:
+      - type: archive
+        url: https://files.pythonhosted.org/packages/f3/cc/23f24bc7cbfec3a0ab508b7e11bc98837d77a91445d5f666a8545353a147/dbus_python-1.5.1.tar.gz
+        sha256: 57423cf87d09b7d084f420b55b737fe654c33339b06df77945620d97795c6ac4
+  - name: norn
+    buildsystem: simple
+    build-commands:
+      - install -d /app/lib/norn
+      - install -m 644 src/norn-gui.py src/norn_cache.py src/norn_common.py src/norn_data.py src/norn_health.py src/norn_portal.py src/norn_switches.py src/norn_ui.py src/norn_version.py /app/lib/norn/
+      - chmod 755 /app/lib/norn/norn-gui.py
+      - install -d /app/bin
+      - |
+        printf '#!/bin/sh\nexec python3 /app/lib/norn/norn-gui.py "$@"\n' > /app/bin/norn
+        chmod 755 /app/bin/norn
+      - sed 's|@BINDIR@/norn-gui|norn|' user/io.github.marthofdoom.norn.desktop > io.github.marthofdoom.norn.desktop
+      - install -D -m 644 io.github.marthofdoom.norn.desktop /app/share/applications/io.github.marthofdoom.norn.desktop
+      - install -D -m 644 packaging/io.github.marthofdoom.norn.metainfo.xml /app/share/metainfo/io.github.marthofdoom.norn.metainfo.xml
+      - for i in io.github.marthofdoom.norn io.github.marthofdoom.norn-tray-dark io.github.marthofdoom.norn-tray-light; do install -D -m 644 assets/$i.svg /app/share/icons/hicolor/scalable/apps/$i.svg; done
+    sources:
+      # a local checkout; for a release, use the tagged source:
+      #   - type: git
+      #     url: https://github.com/marthofdoom/norn.git
+      #     tag: v0.1.0
+      - type: dir
+        path: ../..
+        skip: [.git, .flatpak-builder, build-dir, __pycache__, .screens]

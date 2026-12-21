@@ -12,6 +12,19 @@ import subprocess
 
 import norn_common as gp
 
+
+def packaged():
+    """True when running from the .deb (programs in /usr/libexec/norn): the fixes are named with norn-setup, not install.sh."""
+    return os.path.abspath(__file__).startswith("/usr/libexec/norn/")
+
+
+def user_name():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        return "YOUR-USER"
+
 OK, ATTENTION, INFO, NA = "OK", "Attention", "Info", "Not available"
 INTENTIONAL = "OK (intentional)"
 GIB4 = 4 << 30
@@ -177,9 +190,9 @@ class Health:
                        "running: check the log of %s." % gp.ROOT_UNIT)
         todo = []
         if root is not True:
-            todo.append("Run sudo ./install.sh.")
+            todo.append("Run sudo norn-setup %s." % user_name() if packaged() else "Run sudo ./install.sh.")
         if usr is not True:
-            todo.append("Run ./install.sh --user.")
+            todo.append("Run norn-setup --user." if packaged() else "Run ./install.sh --user.")
         return row("services", item, ATTENTION if (root is False or usr is False) else NA, found, " ".join(todo))
 
     def gamemode(self):
@@ -243,7 +256,8 @@ class Health:
                 lines = f.read().splitlines()
         except OSError:
             return row("conf", item, INFO, "No %s: every game mode feature is off." % CONF_PATH,
-                       "Run sudo ./install.sh --game-mode to create one.")
+                       ("Run sudo norn-setup %s --game-mode to create one." % user_name()) if packaged()
+                       else "Run sudo ./install.sh --game-mode to create one.")
         vals = {}
         for l in lines:
             k, sep, v = l.strip().partition("=")

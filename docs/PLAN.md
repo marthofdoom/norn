@@ -51,7 +51,7 @@ Next:
 - Measurement stays outside the game apart from MangoHud, which is off for anti-cheat games unless enabled.
 
 ## Phase 4: release
-- Debian package. AMD first; Intel and NVIDIA are marked untested until someone tests them.
+- Debian package and Flatpak window (0.1.0, built; untested with a real game). AMD first; Intel and NVIDIA are marked untested until someone tests them.
 - CI runs the tests against a fake cgroup tree.
 
 ## Before each release
