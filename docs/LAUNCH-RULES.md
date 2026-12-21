@@ -43,14 +43,17 @@ With nothing configured, `norn-run` changes nothing about the game. Synchronisat
 - Format `N:cpu,cpu,...`; `Ns:` followed by 2N CPUs in sibling pairs reports SMT. Every CPU number must be below the
   number of online CPUs. `fill_cpu_override` in
   [dlls/ntdll/unix/system.c](https://github.com/ValveSoftware/wine/blob/proton_11.0/dlls/ntdll/unix/system.c).
-- It only changes what the game is told. The affinity makes it true, so Norn sets both or neither.
-- Norn leaves both alone when: you set `WINE_CPU_TOPOLOGY` or `PROTON_CPU_TOPOLOGY` (11.0: 1556-1558), Proton's
+- It only changes what the game is told; the affinity makes it true. For a known Proton build Norn sets both. For an
+  unknown build or a native game it sets the affinity only (a kernel feature, safe for any program).
+- A known build is one whose `version` file names exactly `GE-Proton<N>-<n>`, `cachyos-<N>.0-<date>[-slr]`,
+  `UMU-Proton-<N>.0-<x>` or `proton-<N>.0-<x>` / `experimental-<N>.0-<x>`, with N from 9 to 11.
+- Norn does neither when: you set `WINE_CPU_TOPOLOGY` or `PROTON_CPU_TOPOLOGY` (11.0: 1556-1558), Proton's
   `user_settings.py` mentions it, something already restricted the CPUs (`taskset`), or this Proton limits this game
   itself: `default_cpu_limit` (11.0: 1475, 1559) or a protonfixes game fix, which would step aside for our value
   (GE 11-1 `protonfixes/util.py`: 981-992).
-- Unknown builds and native games get the affinity only (a kernel feature, safe for any program).
-- Cores are taken from the die with the largest L3 first, performance cores first, and the first two cores of the
-  machine last (where Norn's core split keeps background work by default).
+- Cores are taken performance cores first, then from the die with the largest L3, and the first two cores of the
+  machine last (where Norn's core split keeps background work by default). Of two equal dies, the one without those
+  two cores is used when the number fits in it.
 - Default is all threads. No layout is claimed to be faster; choose per game and measure.
 
 ## Wine logging and frame measuring
@@ -64,17 +67,26 @@ With nothing configured, `norn-run` changes nothing about the game. Synchronisat
 
 With `"measure_frames": true` (off by default), and only for a known Proton build:
 
-- `WINEDEBUG` becomes `<yours>,+fps`, or `-all,+fps` when unset (Proton's default plus fps).
-- A small filter process behind the game's standard error takes the fps lines out and passes everything else on.
-  If you asked for `+fps` yourself, the lines are passed on too.
-- Nothing is added when it could change what you see or log: `PROTON_LOG` set, `WINEDEBUG` empty or with `-fps`,
-  or `user_settings.py` setting either.
+- `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
+  plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
+  remembered in `~/.cache/norn/wine-channels.json`). No public build examined has it.
+- `microsecs` and `pid` change the header of every Wine message. With the default `-all` there are none; if your own
+  `WINEDEBUG` lets messages through, they gain a time and a process number.
+- A small filter process behind the game's standard error copies the frame lines to a file and passes everything
+  else on. Frame lines of a channel you asked for yourself are passed on as well.
+- Nothing is added when `PROTON_LOG` is set, `WINEDEBUG` is empty or turns one of these channels off,
+  `user_settings.py` sets `WINEDEBUG` or `PROTON_LOG`, or standard input, output or error is closed.
+- **If the filter process is killed on its own** (out of memory, or by hand), the game's next write to standard error
+  fails with a broken pipe (`SIGPIPE`), which can end a game. Holding a second reader open would instead freeze the
+  game once the pipe filled. Leave measuring off if that matters; Stop in Steam ends both together.
 
 ### Interface for readers
 
-`$XDG_RUNTIME_DIR/norn/frames/<AppId>.log`, one line per report: `<unix time> <fps over the last period> <fps since
-start>`, for example `1800000000.123 59.94 60.01`. The file is emptied when the game starts and cut to its newer
-half above 64 KiB (replaced, so reopen it to follow). No file or no new lines means no measurement, not 0 fps.
+`$XDG_RUNTIME_DIR/norn/wine-fps/<AppId>.log` holds Wine's raw lines containing `:fps:` or `:frametime:`, unchanged,
+for example `1234.567890:0020:0024:trace:fps:win32u_vkQueuePresentKHR 0x... @ approx 59.94fps, total 60.01fps`
+(the time is Wine's performance counter in seconds, then process and thread). The file is emptied when the game
+starts. Beyond 1 MiB it is renamed to `<AppId>.log.1` (replacing the previous one) and a new file is started, so
+reopen it when its inode changes. No file or no new lines means no measurement, not 0 fps.
 
 ## Not set
 
@@ -109,7 +121,8 @@ Norn were removed. Options without `%command%` that start with `-` or `+` are ga
 `norn-run %command% <arguments>`. Anything else (quoted or repeated `%command%`, comments) is left alone.
 
 `norn-run` is a shell stub: if Python or Norn's files are missing or broken it runs the command unchanged. Its
-preparation is limited to 1 second. `NORN_DISABLE=1` in the launch options bypasses it. Uninstalling keeps a
+preparation is limited to 1 second; on any failure, including of the final `exec`, the command is run unchanged
+(by `/bin/sh` if need be). Ignored and blocked signals are passed on as inherited. `NORN_DISABLE=1` in the launch options bypasses it. Uninstalling keeps a
 pass-through stub while any launch options still name it.
 
 Settings: `~/.config/norn/launch.json`

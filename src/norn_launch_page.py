@@ -1,7 +1,7 @@
 """The window's Launch page: Steam launch options per game, the proposed line with norn-run, apply and restore,
 and the core layout of a game. All file work is in norn_steamopts; nothing is written without a click."""
 # norn-managed-file
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
 
@@ -12,7 +12,10 @@ import norn_steamopts as so
 NOTE = ("Norn changes a launch line only when you click Apply, only while Steam is closed, and keeps a backup. "
         "Your own options stay in the line. Restore puts the previous line back.")
 STEAM_OPEN = "Steam is running: exit it completely (Steam menu, Exit) to apply or restore, then press Refresh."
-LAYOUTS = (("All threads (default)", nl.ALL), ("One thread per physical core", nl.PHYSICAL), ("This many cores:", 0))
+# None: no setting of this game's own; 0: the number in the spin box
+LAYOUTS = (("Default", None), ("All threads", nl.ALL), ("One thread per physical core", nl.PHYSICAL),
+           ("This many cores:", 0))
+NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
 COLUMNS = ("Game", "Proton", "Current launch options", "State")
 
 
@@ -28,13 +31,44 @@ def diff_text(old, new):
     return "- %s\n+ %s" % (old or "(no launch options)", new)
 
 
+def layout_name(layout):
+    if type(layout) is int:
+        return "%d cores" % layout
+    return "one thread per physical core" if layout == nl.PHYSICAL else "all threads"
+
+
+class Jobs(QObject):
+    """Runs the file work of the page in its own thread, one job at a time."""
+    request = pyqtSignal(object)
+    done = pyqtSignal(object, object)           # result, exception or None
+
+    def __init__(self):
+        super().__init__()
+        self.request.connect(self.run)
+
+    @pyqtSlot(object)
+    def run(self, job):
+        try:
+            self.done.emit(job(), None)
+        except Exception as e:
+            self.done.emit(None, e)
+
+
 class LaunchPage(QWidget):
-    def __init__(self, options=None, config=None):
+    def __init__(self, options=None, config=None, sys_root="/sys"):
         super().__init__()
         self.options = options or so.Options()
         self.config = config                        # path of launch.json; None: the usual one
         self.games = []
         self.loaded = False
+        self.open = False
+        self.busy = False
+        self.topology = nl.topology(sys_root)
+        self.thread = QThread(self)
+        self.jobs = Jobs()
+        self.jobs.moveToThread(self.thread)
+        self.jobs.done.connect(self.job_done)
+        self.thread.start()
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel(NOTE, wordWrap=True))
         self.banner = QLabel(wordWrap=True)
@@ -83,19 +117,60 @@ class LaunchPage(QWidget):
         it = self.view.currentItem()
         return self.games[it.data(0, Qt.ItemDataRole.UserRole)] if it else None
 
+    def stop(self):
+        """End the page's thread (the window does this itself)."""
+        self.thread.quit()
+        self.thread.wait()
+
+    def start(self, work):
+        """Do work() and then read the files again, off the UI thread. work returns the message to show, or None."""
+        if self.busy:
+            return
+        self.busy = True
+        self.refresh_btn.setEnabled(False)
+        self.banner.setText("Working...")
+        self.show_selected()
+        options = self.options
+
+        def job():
+            message = None
+            if work:
+                try:
+                    message = work()
+                except so.ReadBack as e:
+                    message = str(e)
+                except (so.Refused, OSError) as e:
+                    message = "Nothing was changed: %s" % e
+            try:
+                games = options.listing() + [dict(g, shortcut=True, saved=False, proposed=None, tool="")
+                                             for g in options.shortcuts()]
+            except (so.Refused, OSError) as e:
+                games, message = [], "%s%s" % (message + "\n" if message else "", e)
+            return message, games, so.steam_running(options.proc)
+        self.jobs.request.emit(job)
+
     def reload(self):
+        self.start(None)
+
+    @pyqtSlot(object, object)
+    def job_done(self, result, error):
+        self.busy = False
+        self.refresh_btn.setEnabled(True)
+        if error is not None:
+            self.banner.setText("")
+            self.message.setText("Could not read the Steam settings: %r" % (error,))
+            self.show_selected()
+            return
+        message, games, self.open = result
         keep = self.selected()
         keep = keep and (keep["file"], keep["appid"])
         self.loaded = True
-        try:
-            self.games = self.options.listing() + [dict(g, shortcut=True, saved=False, proposed=None, tool="")
-                                                    for g in self.options.shortcuts()]
-        except (so.Refused, OSError) as e:
-            self.games = []
-            self.message.setText(str(e))
-        self.open = so.steam_running(self.options.proc)
-        self.banner.setText(STEAM_OPEN if self.open else "" if self.games else "No Steam launch settings were found.")
+        if message is not None:
+            self.message.setText(message)
+        self.banner.setText(STEAM_OPEN if self.open else "" if games else "No Steam launch settings were found.")
+        self.view.blockSignals(True)
         self.view.clear()
+        self.games = games
         current = None
         for i, g in enumerate(self.games):
             it = QTreeWidgetItem([g["name"], g["tool"], g["current"] or "", state_text(g)])
@@ -111,11 +186,12 @@ class LaunchPage(QWidget):
             hdr.setSectionResizeMode(col, mode)
         if current:
             self.view.setCurrentItem(current)
+        self.view.blockSignals(False)
         self.show_selected()
 
     def show_selected(self):
         g = self.selected()
-        closed = self.loaded and not self.open
+        closed = self.loaded and not self.open and not self.busy
         self.restore_all_btn.setEnabled(closed and any(x["saved"] for x in self.games))
         self.apply_btn.setEnabled(bool(g and closed and g["proposed"]))
         self.restore_btn.setEnabled(bool(g and closed and g["saved"]))
@@ -134,46 +210,51 @@ class LaunchPage(QWidget):
         else:
             lines.append(g["reason"])
             lines += so.hints(g["current"])
-        self.detail.setText("\n\n".join(lines))
-        layout = self.game_layout(g["appid"])
-        index = 1 if layout == nl.PHYSICAL else 2 if type(layout) is int else 0
+        own, inherited = self.settings(g["appid"])
+        self.layout_box.setItemText(0, "Default: %s%s" % (
+            layout_name(inherited or nl.ALL), " (from the settings file)" if inherited else ""))
+        index = 0 if own is None else 1 if own == nl.ALL else 2 if own == nl.PHYSICAL else 3
         self.layout_box.setCurrentIndex(index)
-        if index == 2:
-            self.cores.setValue(layout)
-        self.cores.setEnabled(index == 2 and self.layout_box.isEnabled())
+        if index == 3:
+            self.cores.setValue(own)
+        self.cores.setEnabled(index == 3 and self.layout_box.isEnabled())
+        effective = own or inherited or nl.ALL
+        if not g.get("shortcut") and effective != nl.ALL and nl.plan(effective, *self.topology) is None:
+            lines.append(NO_EFFECT)
+        self.detail.setText("\n\n".join(lines))
 
-    def game_layout(self, appid):
+    def settings(self, appid):
+        """(the game's own layout, the one for all games), each None when not set."""
         try:
-            return norn_launch.load_config(self.config)["games"].get(appid, {}).get("layout") or nl.ALL
+            cfg = norn_launch.load_config(self.config)
+            return cfg["games"].get(appid, {}).get("layout"), cfg["layout"]
         except (OSError, ValueError, AttributeError):
-            return nl.ALL
+            return None, None
 
     def save_layout(self, *_):
         g = self.selected()
         if not g or g.get("shortcut"):
             return
         layout = LAYOUTS[self.layout_box.currentIndex()][1]
-        layout = layout or self.cores.value()
-        self.cores.setEnabled(type(layout) is int)
+        if layout == 0:
+            layout = self.cores.value()
         try:
             cfg = norn_launch.load_config(self.config)
-            cfg["games"].setdefault(g["appid"], {})["layout"] = layout
+            game = cfg["games"].setdefault(g["appid"], {})
+            if layout is None:
+                game.pop("layout", None)
+            else:
+                game["layout"] = layout
             norn_launch.save_config(cfg, self.config)
             self.message.setText("Saved. It takes effect at the next start of the game, through norn-run.")
         except (OSError, ValueError) as e:
             self.message.setText("Could not save: the launch settings file is unreadable (%s)." % e)
-
-    def act(self, fn):
-        try:
-            self.message.setText(fn())
-        except (so.Refused, OSError) as e:
-            self.message.setText("Nothing was changed: %s" % e)
-        self.reload()
+        self.show_selected()
 
     def on_apply(self):
         g = self.selected()
         if g and g["proposed"]:
-            self.act(lambda: "Applied to %s. Backup: %s" % (
+            self.start(lambda: "Applied to %s. Backup: %s" % (
                 g["name"], self.options.apply(g["file"], g["appid"], expect=g["proposed"])))
 
     def _restore(self, *which):
@@ -183,7 +264,7 @@ class LaunchPage(QWidget):
     def on_restore(self):
         g = self.selected()
         if g:
-            self.act(lambda: self._restore(g["file"], g["appid"]))
+            self.start(lambda: self._restore(g["file"], g["appid"]))
 
     def on_restore_all(self):
-        self.act(self._restore)
+        self.start(self._restore)

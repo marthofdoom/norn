@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -73,8 +74,10 @@ class Layout(Base):
         kw = {"cores": 16, "ccds": 2, "l3": [32768, 98304]}
         cpus = self.plan(6, **kw)[0]
         self.assertEqual({c for c in cpus if c < 16}, set(range(8, 14)))
-        cpus = self.plan(6, cores=16, ccds=2)[0]                                # equal caches: inside one die
-        self.assertEqual({c for c in cpus if c < 16}, set(range(2, 8)))
+        cpus = self.plan(6, cores=16, ccds=2)[0]            # equal caches: the die without the background cores
+        self.assertEqual({c for c in cpus if c < 16}, set(range(8, 14)))
+        cpus = self.plan(10, cores=16, ccds=2)[0]           # does not fit in one die: order as before
+        self.assertEqual({c for c in cpus if c < 16}, set(range(2, 8)) | {0, 1, 8, 9})
 
     def test_hybrid(self):
         kw = {"cores": 12, "pcores": 4}
@@ -95,6 +98,8 @@ class Plan(Base):
         super().setUp()
         self.sys = sysfs(self.tmp + "/sys", cores=max(2, (os.cpu_count() or 4) // 2))
         self.cfg = self.tmp + "/launch.json"
+        os.environ["XDG_CACHE_HOME"] = self.tmp + "/cache"
+        self.addCleanup(os.environ.pop, "XDG_CACHE_HOME", None)
         self.set_config(layout="physical", measure_frames=True)
         online = nl.topology(self.sys)[0]
         self.real = os.sched_getaffinity
@@ -125,8 +130,22 @@ class Plan(Base):
     def test_known_build_gets_topology_and_fps(self):
         p = self.make(self.proton("GE-Proton10-34"))
         self.assertIn(b"WINE_CPU_TOPOLOGY", p["env"])
-        self.assertEqual(p["env"][b"WINEDEBUG"], b"-all,+fps")
-        self.assertEqual(p["frames"], (self.tmp + "/run/norn/frames/42.log", False))
+        self.assertEqual(p["env"][b"WINEDEBUG"], b"-all,+microsecs,+pid,+fps")
+        self.assertEqual(p["frames"], (self.tmp + "/run/norn/wine-fps/42.log", (b":fps:", b":frametime:")))
+
+    def test_frametime_only_when_the_build_has_the_channel(self):
+        argv = self.proton("GE-Proton11-1")
+        so = os.path.dirname(argv[4]) + "/files/lib/wine/x86_64-unix/win32u.so"
+        put(so, "target_frametime\0")
+        self.assertNotIn(b"frametime", self.make(argv)["env"][b"WINEDEBUG"])
+        with open(so, "wb") as f:
+            f.write(b"x\xfffps\0\xffframetime\0x")
+        self.assertEqual(self.make(argv)["env"][b"WINEDEBUG"], b"-all,+microsecs,+pid,+fps,+frametime")
+        st = os.stat(so)
+        with open(so, "r+b") as f:
+            f.write(b"\0" * st.st_size)
+        os.utime(so, ns=(st.st_atime_ns, st.st_mtime_ns))       # same size and time: the cached answer is used
+        self.assertIn(b"+frametime", self.make(argv)["env"][b"WINEDEBUG"])
 
     def test_unknown_build_and_native_game_get_affinity_only(self):
         for argv in (self.proton("my-build-3"), ["/games/native game", "--x"]):
@@ -141,9 +160,10 @@ class Plan(Base):
             p = self.make(argv, **{var: "2:0,1"})
             self.assertIsNone(p["cpus"])
             self.assertNotIn(b"WINE_CPU_TOPOLOGY", p["env"])
-        self.assertEqual(self.make(argv, WINEDEBUG="+loaddll")["env"][b"WINEDEBUG"], b"+loaddll,+fps")
+        self.assertEqual(self.make(argv, WINEDEBUG="+loaddll")["env"][b"WINEDEBUG"],
+                         b"+loaddll,+microsecs,+pid,+fps")
         p = self.make(argv, WINEDEBUG="-all,+fps")
-        self.assertEqual((p["env"][b"WINEDEBUG"], p["frames"][1]), (b"-all,+fps", True))
+        self.assertEqual((p["env"][b"WINEDEBUG"], p["frames"][1]), (b"-all,+fps,+microsecs,+pid", (b":frametime:",)))
         for var, val in (("WINEDEBUG", "-fps"), ("PROTON_LOG", "1")):
             self.assertIsNone(self.make(argv, **{var: val})["frames"], var)
         self.assertEqual(self.make(argv, NORN_DISABLE="1")["cpus"], None)
@@ -181,20 +201,23 @@ class Plan(Base):
             with self.assertRaises(ValueError, msg=text):
                 self.make(["x"])
 
-    def test_filter_passes_everything_else_through(self):
+    def test_filter_keeps_raw_lines_and_passes_the_rest(self):
         r, w = os.pipe()
         r2, w2 = os.pipe()
-        fps = b"0024:trace:fps:win32u_vkQueuePresentKHR 0x1 @ approx 59.94fps, total 60.01fps\n"
-        os.write(w, b"hello\n" + fps + b"bye no newline")
+        fps = b"12.000001:0020:0024:trace:fps:f 0x1 @ approx 59.94fps, total 60.01fps\n"
+        ft = b"12.000002:0020:0024:trace:frametime:f 16683\n"
+        os.write(w, b"hello\n" + fps + ft + b"bye no newline")
         os.close(w)
-        path = self.tmp + "/frames.log"
-        nlr.pump(r, w2, path, False)
+        os.mkdir(self.tmp + "/frames")
+        path = self.tmp + "/frames/frames.log"
+        nlr.pump(r, w2, path, nlr.MARKERS)
         self.assertEqual(os.read(r2, 1000), b"hello\nbye no newline")
         with open(path, "rb") as f:
-            self.assertEqual(f.read().split()[1:], [b"59.94", b"60.01"])
-        for _ in range(3000):
-            nlr.write_frame(path, fps)
-        self.assertLess(os.path.getsize(path), nlr.FRAMES_MAX + 100)
+            self.assertEqual(f.read(), fps + ft)
+        for _ in range(3):
+            nlr.write_frames(path, b"x" * (nlr.FRAMES_MAX // 2 + 1))
+        self.assertEqual(sorted(os.listdir(self.tmp + "/frames")), ["frames.log", "frames.log.1"])
+        self.assertLess(os.path.getsize(path), nlr.FRAMES_MAX + 1)
         for fd in (r, r2, w2):
             os.close(fd)
 
@@ -208,7 +231,8 @@ class Exec(Base):
     ARGS = ["a b", "$HOME", "`x`", ";", "", "--", "%command%", "ü\"'"]
 
     def run_it(self, cmd, **env):
-        e = dict(os.environ, NORN_LAUNCH_CONFIG=self.tmp + "/launch.json", XDG_RUNTIME_DIR=self.tmp + "/run", MY="kept")
+        e = dict(os.environ, NORN_LAUNCH_CONFIG=self.tmp + "/launch.json", XDG_RUNTIME_DIR=self.tmp + "/run", MY="kept",
+                 XDG_CACHE_HOME=self.tmp + "/cache")
         e.pop("WINEDEBUG", None)
         e.update(env)
         return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=20)
@@ -244,22 +268,99 @@ class Exec(Base):
         put(self.tmp + "/GE/proton", "import os,sys\nsys.stderr.write('err line\\n')\n"
             "sys.stderr.write('1:trace:fps:x 0x1 @ approx 30.00fps, total 31.00fps\\n')\nprint(os.environ['WINEDEBUG'])\n")
         r = self.run_it(self.launcher(sys.executable, self.tmp + "/GE/proton", "run"), SteamAppId="7")
-        self.assertEqual((r.stdout, r.stderr), ("-all,+fps\n", "err line\n"))
-        with open(self.tmp + "/run/norn/frames/7.log") as f:
-            self.assertEqual(f.read().split()[1:], ["30.00", "31.00"])
+        self.assertEqual((r.stdout, r.stderr), ("-all,+microsecs,+pid,+fps\n", "err line\n"))
+        with open(self.tmp + "/run/norn/wine-fps/7.log") as f:
+            self.assertEqual(f.read(), "1:trace:fps:x 0x1 @ approx 30.00fps, total 31.00fps\n")
 
-    def test_installed_stub_survives_missing_files(self):
-        """The shell stub as install.sh writes it, with and without the program behind it."""
+    def measuring_game(self):
+        put(self.tmp + "/launch.json", '{"measure_frames": true}')
+        put(self.tmp + "/GE/version", "1 GE-Proton10-34\n")
+        put(self.tmp + "/GE/proton", "import os,sys\n"
+            "open(sys.argv[2],'w').write(os.environ.get('WINEDEBUG','unset'))\n")
+        return self.launcher(sys.executable, self.tmp + "/GE/proton", "run", self.tmp + "/seen")
+
+    def test_no_measuring_with_a_closed_standard_stream(self):
+        cmd = self.measuring_game()
+        for closed in ("<&-", ">&-", "2>&-"):
+            self.run_it(["sh", "-c", 'exec "$@" ' + closed, "sh"] + cmd, SteamAppId="7")
+            with open(self.tmp + "/seen") as f:
+                self.assertEqual(f.read(), "unset", closed)
+            os.unlink(self.tmp + "/seen")
+
+    def script(self, body, **env):
+        """Run norn_launch inside a helper that breaks something first."""
+        return self.run_it([sys.executable, "-I", "-B", "-c", "import os, signal, sys\nsys.path.insert(0, %r)\n"
+                            "import norn_launch as n\n" % SRC + body], **env)
+
+    def test_second_fork_failing_leaves_stderr_alone(self):
+        r = self.script("real, calls = os.fork, []\n"
+                        "def fork():\n"
+                        "    calls.append(1)\n"
+                        "    if len(calls) > 1: raise OSError('no more processes')\n"
+                        "    return real()\n"
+                        "os.fork = fork\n"
+                        "try:\n    n.start_filter(%r, n.MARKERS)\n"
+                        "except OSError:\n    print('raised')\n"
+                        "os.write(2, b'still here\\n')\n" % (self.tmp + "/f.log"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "raised\n", "still here\n"))
+
+    def test_time_limit_striking_late(self):
+        """At the disarm, after the affinity was set: the command still runs, unchanged and unrestricted."""
+        cpus = sorted(os.sched_getaffinity(0))
+        r = self.script("n.make_plan = lambda a, e: {'env': {b'MY': b'changed'}, 'cpus': {%d}, 'frames': None}\n"
+                        "real = signal.setitimer\n"
+                        "def timer(which, value, *a):\n"
+                        "    if value == 0 and not timer.hit:\n"
+                        "        timer.hit = True\n"
+                        "        raise n._Late()\n"
+                        "    return real(which, value, *a)\n"
+                        "timer.hit = False\n"
+                        "signal.setitimer = timer\n"
+                        "n.main([sys.executable, '-c', 'import os;print(os.environ[\"MY\"], "
+                        "len(os.sched_getaffinity(0)))'])\n" % cpus[0])
+        self.assertEqual(r.stdout, "kept %d\n" % len(cpus), r.stderr)
+
+    def test_exec_error_falls_back_to_the_shell(self):
+        path = self.tmp + "/no shebang"
+        put(path, 'echo "ran $1 $MY"\n')
+        os.chmod(path, 0o755)
+        r = self.run_it(self.launcher(path, "a b"))
+        self.assertEqual((r.returncode, r.stdout), (0, "ran a b kept\n"), r.stderr)
+
+    def stub(self, lib):
+        """The shell stub exactly as install.sh writes it."""
         with open(os.path.join(_path.ROOT, "install.sh")) as f:
             script = f.read()
         block = script[script.index("        { printf '#!/bin/sh"):]
         block = block[:block.index('> "$tmp"')]
+        stub = self.tmp + "/norn-run"
+        subprocess.run(["bash", "-c", 'MARK=m lib="$1"\n%s > "$2"' % block, "x", lib, stub], check=True)
+        return stub
+
+    def test_installed_stub_survives_missing_files(self):
+        put(self.tmp + "/broken/norn_launch.py", "def (\n")
         for lib in (SRC, self.tmp + "/gone", self.tmp + "/broken"):
-            put(self.tmp + "/broken/norn_launch.py", "def (\n")
-            stub = self.tmp + "/norn-run"
-            subprocess.run(["bash", "-c", 'MARK=m lib="$1"\n%s > "$2"' % block, "x", lib, stub], check=True)
-            r = self.run_it(["sh", stub] + SHOW + self.ARGS)
+            r = self.run_it(["sh", self.stub(lib)] + SHOW + self.ARGS)
             self.assertEqual(json.loads(r.stdout)[0], self.ARGS, lib)
+
+    def test_signals_are_left_as_inherited(self):
+        stub = self.stub(SRC)
+        show = ["grep", "-E", "^Sig(Ign|Blk)", "/proc/self/status"]
+        for trap in ("", "trap '' PIPE; ", "trap '' XFSZ ALRM; ", "trap '' PIPE XFSZ ALRM INT HUP; "):
+            def run(cmd):                   # the control goes through a shell too, as Steam's line does
+                return self.run_it(["sh", "-c", trap + 'exec "$@"', "sh"] + cmd).stdout
+            self.assertEqual(run(["sh", stub] + show), run(show), trap)
+        def block():
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM, signal.SIGUSR1})
+        # norn-run itself keeps a blocked mask. (Some shells, Debian's dash among them, clear it when they start,
+        # so this is checked without the stub.)
+        r, c = (subprocess.run(cmd, capture_output=True, text=True, preexec_fn=block, timeout=20).stdout
+                for cmd in (self.launcher(*show), show))
+        self.assertEqual(r, c)
+
+    def test_stub_keeps_the_games_own_variables(self):
+        r = self.run_it(["sh", self.stub(SRC), "sh", "-c", 'echo "$k $v $s $p $l"'], k="1", v="2", s="3", p="4", l="5")
+        self.assertEqual(r.stdout, "1 2 3 4 5\n")
 
 
 if __name__ == "__main__":

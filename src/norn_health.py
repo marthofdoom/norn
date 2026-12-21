@@ -257,10 +257,16 @@ class Health:
         out = []
         for pid in sorted(reapers):
             r = norn_verify.game_report(procs, pid, query, proc, self.root)
-            found = "NTsync: %s (%s). GameMode: %s (%s). Proton: %s. CPUs: %s." % (
-                r["sync"] + r["gamemode"] + (r["proton"], r["cpus"]))
-            states = (r["sync"][0], r["gamemode"][0])
-            status = ATTENTION if norn_verify.OFF in states else NA if norn_verify.UNKNOWN in states else OK
+            sync, gm = r["sync"], r["gamemode"]
+            found = "GameMode: %s (%s). Proton: %s. CPUs: %s." % (gm + (r["proton"], r["cpus"]))
+            states, unsupported = [gm[0]], False
+            if sync:
+                found = "NTsync: %s (%s). " % sync + found
+                unsupported = sync[0] == norn_verify.OFF and sync[1].startswith(norn_verify.NO_SUPPORT)
+                if not unsupported:
+                    states.append(sync[0])
+            status = (ATTENTION if norn_verify.OFF in states else NA if norn_verify.UNKNOWN in states
+                      else INFO if unsupported else OK)
             out.append(row("game-%s" % r["appid"], "Running: %s" % self.names.name(r["appid"]), status, found))
         getattr(query, "close", lambda: None)()
         return out

@@ -62,6 +62,21 @@ class Verify(unittest.TestCase):
         put(self.proton + "/files/bin/wineserver", b"\x7fELF")
         self.assertIn("no NTsync support", self.report()["sync"][1])
 
+    def test_health_status_for_native_games_and_old_builds(self):
+        h = nh.Health(self.root)
+        h.gm_query = lambda: lambda pid: 2
+        put(self.proton + "/files/bin/wineserver", b"\x7fELF")
+        r, = h.running_games()
+        self.assertEqual(r["status"], nh.INFO)
+        self.assertIn("no NTsync support", r["found"])
+        for pid in (101, 102, 103):
+            shutil.rmtree("%s/%d" % (self.proc, pid))
+        put(self.proc + "/100/cmdline", "/s/reaper\0SteamLaunch\0AppId=5\0--\0/games/native\0")
+        self.add(104, 100, "native", ["/games/native"])
+        r, = h.running_games()
+        self.assertEqual(r["status"], nh.OK)
+        self.assertNotIn("NTsync", r["found"])
+
     def test_unknown_and_gamemode(self):
         shutil.rmtree(self.proc + "/102")
         self.assertEqual(self.report()["sync"][0], nv.UNKNOWN)

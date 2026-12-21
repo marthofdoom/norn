@@ -9,6 +9,7 @@ import norn_common as gp
 import norn_launch
 
 ON, OFF, UNKNOWN = "in effect", "not in effect", "unknown"
+NO_SUPPORT = "this Proton build has no NTsync support"
 NTSYNC_FDS = ("/dev/ntsync", "anon_inode:ntsync")      # the device, and the objects made from it
 
 
@@ -55,19 +56,19 @@ def has_ntsync_code(proton_dir):
 def why_no_ntsync(found, env, proton, root=""):
     dev = root + "/dev/ntsync"
     using = " (using %s)" % " and ".join(sorted(found)) if found else ""
+    if proton and has_ntsync_code(proton["dir"]) is False:
+        return NO_SUPPORT + using
     if not os.path.exists(dev):
         return "there is no /dev/ntsync device" + using
     if not os.access(dev, os.R_OK | os.W_OK):
         return "your user cannot open /dev/ntsync" + using
     if norn_launch.nonzero(env.get(b"PROTON_NO_NTSYNC", b"")):
         return "PROTON_NO_NTSYNC is set for this game" + using
-    if proton and has_ntsync_code(proton["dir"]) is False:
-        return "this Proton build has no NTsync support" + using
     return "this game is not using it%s; restart the game if the device appeared after it started" % using
 
 
 def game_report(procs, reaper, query=None, proc="/proc", root=""):
-    """{"appid", "sync": (state, detail), "proton": text, "gamemode": (state, detail), "cpus": text}.
+    """{"appid", "sync": (state, detail) or None for a native game, "proton", "gamemode": (state, detail), "cpus"}.
     query(pid) is GameMode's QueryStatusByPID."""
     tree = [p for p in gp.descendants(procs, reaper) if p in procs]
     argvs = [procs[p].argv for p in tree]
@@ -83,10 +84,12 @@ def game_report(procs, reaper, query=None, proc="/proc", root=""):
         out["proton"] = "unknown" if wine else "no Proton (native game)"
 
     found, readable = sync_seen(tree, proc)
-    if "ntsync" in found:
+    if not (wine or proton) and readable:
+        out["sync"] = None                          # a native game: Windows synchronisation does not apply
+    elif "ntsync" in found:
         out["sync"] = (ON, "NTsync")
-    elif not readable or not (wine or proton):
-        out["sync"] = (UNKNOWN, "no Windows game processes to look at" if readable else "the processes cannot be read")
+    elif not readable:
+        out["sync"] = (UNKNOWN, "the processes cannot be read")
     elif not any(procs[p].comm.startswith("wineserver") for p in tree):
         out["sync"] = (UNKNOWN, "the game is still starting, or its wineserver is not visible")
     else:

@@ -65,13 +65,18 @@ def topology(sys_root="/sys"):
     return online, cores
 
 
-def preference(cores):
+def preference(cores, count=0):
     """The order in which a limited layout takes cores: performance cores first, then the largest L3 (the larger
     die of a two-die CPU), and within a die the first two cores last. Those two are where the helper's core split
-    keeps background work by default (BACKGROUND_CPUS=auto), and core 0 also takes interrupts."""
-    first = {min(c.cpus) for c in sorted(cores, key=lambda c: c.cpus[0])[:2]}
-    return sorted(cores, key=lambda c: (not c.performance, -c.l3_size, min(c.l3) if c.l3 else 0,
-                                        c.cpus[0] in first, c.cpus[0]))
+    keeps background work by default (BACKGROUND_CPUS=auto), and core 0 also takes interrupts. Of two equal dies,
+    one without those cores comes first when count cores fit in it."""
+    first = sorted(cores, key=lambda c: c.cpus[0])[:2]
+    busy = {c.l3 for c in first}
+    free = {c.l3 for c in cores if c.l3 not in busy
+            and count <= sum(1 for x in cores if x.l3 == c.l3 and x.performance)}
+    low = {min(c.cpus) for c in first}
+    return sorted(cores, key=lambda c: (not c.performance, -c.l3_size, c.l3 not in free,
+                                        min(c.l3) if c.l3 else 0, c.cpus[0] in low, c.cpus[0]))
 
 
 def plan(layout, online, cores, allowed=None):
@@ -85,7 +90,7 @@ def plan(layout, online, cores, allowed=None):
     if layout == PHYSICAL:
         groups = [[c.cpus[0]] for c in cores]
     elif type(layout) is int and 0 < layout < len(cores):
-        groups = [c.cpus for c in preference(cores)[:layout]]
+        groups = [c.cpus for c in preference(cores, layout)[:layout]]
         groups.sort()
     else:
         return None

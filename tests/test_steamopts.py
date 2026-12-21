@@ -1,12 +1,16 @@
 """Steam launch options on generated files only."""
+import json
 import os
 import shutil
 import struct
+import threading
 import tempfile
+import time
 import unittest
 
 import _path
 import norn_steamopts as so
+import test_launch
 
 
 def vdf(apps, newline="\n"):
@@ -183,6 +187,33 @@ class Files(unittest.TestCase):
         with self.assertRaises(so.Refused):
             self.o.apply(g["file"], "20")
 
+    def test_a_thousand_games_are_quick(self):
+        apps = {str(i): ['"LaunchOptions"\t\t"-n%d"' % i] for i in range(1000, 2000)}
+        self.put(self.cfg, vdf(apps))
+        t = time.monotonic()
+        self.assertEqual(len(self.o.listing()), 1000)
+        self.assertLess(time.monotonic() - t, 1.0)
+        cfg = self.o.configs()[0]
+        entries = {}
+        for a in apps:
+            entries[cfg + "\n" + a] = {"original": "-o", "applied": "-n" + a}
+        self.o.save(entries)
+        t = time.monotonic()
+        self.assertEqual(self.o.restore(), (1000, []))
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def test_read_back_failure_says_the_file_was_replaced(self):
+        cfg, real = self.o.configs()[0], self.o.write_atomic
+
+        def write(path, data, mode, check=None):
+            real(path, data, mode, check)
+            if path == cfg:
+                self.put(path, b"garbled")
+        self.o.write_atomic = write
+        with self.assertRaises(so.ReadBack) as e:
+            self.o.apply(cfg, "10")
+        self.assertIn("WAS replaced", str(e.exception))
+
     def test_shortcuts_are_read_only(self):
         def s(k, v):
             return b"\x01" + k + b"\0" + v + b"\0"
@@ -207,24 +238,58 @@ except ImportError:
 class Page(Files):
     """The same files, driven through the window's page."""
 
-    def test_clicks(self):
-        app = QApplication.instance() or QApplication([])                       # noqa: F841
-        w = page.LaunchPage(self.o, self.tmp + "/launch.json")
+    def wait(self, w):
+        end = time.monotonic() + 10
+        while w.busy and time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        self.assertFalse(w.busy)
+
+    def page(self, **config):
+        Page.app = QApplication.instance() or QApplication([])                  # must outlive the page
+        sys_root = test_launch.sysfs(self.tmp + "/sys", cores=8, smt=False)
+        if config:
+            self.put(self.tmp + "/launch.json", json.dumps(config).encode())
+        w = page.LaunchPage(self.o, self.tmp + "/launch.json", sys_root)
+        self.addCleanup(w.stop)
         w.reload()
-        self.assertEqual(self.now(), self.data)                                 # opening changes nothing
+        self.wait(w)
         w.view.setCurrentItem(w.view.topLevelItem(0))                           # "Ten"
+        return w
+
+    def test_clicks(self):
+        real = self.o.listing
+        threads = []
+        self.o.listing = lambda: threads.append(threading.current_thread()) or real()
+        w = self.page()
+        self.assertNotIn(threading.main_thread(), threads)
+        self.assertEqual(self.now(), self.data)                                 # opening changes nothing
         self.assertIn("norn-run", w.detail.text())
         w.apply_btn.click()
+        self.wait(w)
         self.assertIn("norn-run", so.get_option(self.now(), "10"))
-        w.layout_box.setCurrentIndex(1)
+        w.layout_box.setCurrentIndex(3)
         w.save_layout()
-        self.assertEqual(w.game_layout("10"), "physical")
+        self.assertEqual(w.settings("10"), (6, None))
         w.restore_all_btn.click()
+        self.wait(w)
         self.assertEqual(self.now(), self.data)
         self.put(self.tmp + "/proc/5/comm", b"steam\n")
         w.reload()
+        self.wait(w)
         self.assertFalse(w.apply_btn.isEnabled() or w.restore_btn.isEnabled())
         self.assertIn("Steam is running", w.banner.text())
+
+    def test_inherited_and_ineffective_layouts(self):
+        w = self.page(layout="physical")
+        self.assertEqual(w.layout_box.currentText(), "Default: one thread per physical core (from the settings file)")
+        self.assertIn(page.NO_EFFECT, w.detail.text())                          # no SMT: nothing to restrict
+        w.layout_box.setCurrentIndex(3)
+        w.save_layout()
+        self.assertNotIn(page.NO_EFFECT, w.detail.text())
+        w.layout_box.setCurrentIndex(0)
+        w.save_layout()
+        self.assertEqual(w.settings("10"), (None, "physical"))
 
 
 for name in [n for n in vars(Files) if n.startswith("test_")]:

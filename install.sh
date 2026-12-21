@@ -252,9 +252,12 @@ user_install() {
     if tmp=$(mktemp); then
         printf '#!/bin/sh\n# %s\nexec python3 "%s/norn_steamopts.py" "$@"\n' "$MARK" "$lib" > "$tmp"
         put_file "$tmp" "$bin/norn-options" 755
-        # norn-run starts games: it must run the command even when Python or our files are missing or broken
-        { printf '#!/bin/sh\n# %s\np=/usr/bin/python3 l="%s/norn_launch.py"\n' "$MARK" "$lib"
-          printf '"$p" -I -B "$l" --check >/dev/null 2>&1 && exec "$p" -I -B "$l" "$@"\nexec "$@"\n'; } > "$tmp"
+        # norn-run starts games: it must run the command even when Python or our files are missing or broken.
+        # It notes the ignored signals before Python changes any; its own variable names avoid the game's.
+        { printf '#!/bin/sh\n# %s\nnorn_p=/usr/bin/python3 norn_l="%s/norn_launch.py" norn_s=0\n' "$MARK" "$lib"
+          printf 'while read -r norn_k norn_v; do [ "$norn_k" = SigIgn: ] && norn_s=$norn_v; done </proc/$$/status\n'
+          printf '"$norn_p" -I -B "$norn_l" --check >/dev/null 2>&1 && exec "$norn_p" -I -B "$norn_l" --sigign "$norn_s" "$@"\n'
+          printf 'exec "$@"\n'; } > "$tmp"
         put_file "$tmp" "$bin/norn-run" 755; rm -f "$tmp"
     else fail "mktemp"; fi
     if tmp=$(mktemp); then
@@ -273,6 +276,25 @@ user_install() {
     finish "$APP_NAME: per-user part installed. Memory protection also needs the root part (sudo ./install.sh)."
 }
 
+# remove_norn_run FILE DATA_DIR: Launch options that name norn-run would stop their games from starting if it
+# vanished, so while any do it becomes a pass-through. If that cannot be written, what is there stays.
+remove_norn_run() {
+    local f=$1 data=$2 flat=${HOME:?}/.var/app/com.valvesoftware.Steam root
+    local -a look=("$data/$APP_ID/launch-originals.json" "${HOME:?}/.local/share/$APP_ID/launch-originals.json")
+    for root in "${HOME:?}/.local/share/Steam" "$data/Steam" "${HOME:?}/.steam/steam" "$flat/.local/share/Steam" \
+        "$flat/.steam/steam"; do
+        look+=("$root"/userdata/*/config/localconfig.vdf "$root"/userdata/*/config/shortcuts.vdf)
+    done
+    grep -qs norn-run "${look[@]}" || { remove_file "$f"; return 0; }
+    if [ -e "$f" ] && ! grep -qs "$MARK" "$f"; then
+        warn "$f was not written by this installer; left in place"; SKIPPED+=("$f")
+    elif { printf '#!/bin/sh\n# %s\nexec "$@"\n' "$MARK" > "$f.new"; } && chmod 755 "$f.new" && mv -f "$f.new" "$f"; then
+        note "kept $f as a pass-through: some Steam launch options still name it"
+    else
+        rm -f "$f.new"; fail "write the pass-through $f (the existing one is kept)"
+    fi
+}
+
 user_uninstall() {
     [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
     local lib=${HOME:?}/.local/lib/$APP_ID bin=${HOME:?}/.local/bin cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config}/systemd/user
@@ -289,16 +311,7 @@ user_uninstall() {
     for f in $ICONS; do remove_file "$icons/$f.svg"; done
     quiet_remove "${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/$APP_REV.desktop"     # "Start in the tray at login"
     remove_file "$bin/norn-watch"; remove_file "$bin/norn-gui"; remove_file "$bin/norn-options"
-    # Launch options that name norn-run would stop their games from starting if it vanished
-    if grep -qs norn-run "${HOME:?}/.local/share/$APP_ID/launch-originals.json" \
-        "${HOME:?}"/.local/share/Steam/userdata/*/config/localconfig.vdf "$data"/Steam/userdata/*/config/shortcuts.vdf \
-        "${HOME:?}"/.steam/steam/userdata/*/config/shortcuts.vdf && tmp=$(mktemp); then
-        printf '#!/bin/sh\n# %s\nexec "$@"\n' "$MARK" > "$tmp"
-        put_file "$tmp" "$bin/norn-run" 755; rm -f "$tmp"
-        note "kept $bin/norn-run as a pass-through: some Steam launch options still name it"
-    else
-        remove_file "$bin/norn-run"
-    fi
+    remove_norn_run "$bin/norn-run" "$data"
     for f in src/*.py; do remove_file "$lib/$(basename "$f")"; done
     rmdir "${lib:?}" 2>/dev/null
     run "daemon-reload" systemctl --user daemon-reload

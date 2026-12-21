@@ -27,6 +27,10 @@ class Refused(Exception):
 
 # ---- VDF text: parsed into byte positions, edited in place ----------------------------------
 
+class ReadBack(Refused):
+    """The file WAS replaced but does not hold what was written; the text says where the previous one is."""
+
+
 class Node:
     """One "key" value or "key" { ... } pair. key is the raw text between the quotes; for a value, vstart/vend
     are the positions of its raw text; for a block, children is a list and close the position of its "}"."""
@@ -133,9 +137,9 @@ def app_nodes(data):
     return out
 
 
-def get_option(data, appid):
-    """The game's launch options, or None when it has none set."""
-    node = app_nodes(data).get(appid)
+def option_of(data, apps, appid):
+    """The game's launch options from already parsed app blocks, or None when it has none set."""
+    node = apps.get(appid)
     if node is None:
         return None
     opt = child(node.children, KEY)
@@ -146,6 +150,10 @@ def get_option(data, appid):
     return unescape(data[opt.vstart:opt.vend])
 
 
+def get_option(data, appid):
+    return option_of(data, app_nodes(data), appid)
+
+
 def _line_start(data, pos):
     start = data.rfind(b"\n", 0, pos) + 1
     if data[start:pos].strip(b" \t"):
@@ -153,9 +161,9 @@ def _line_start(data, pos):
     return start
 
 
-def set_option(data, appid, value):
-    """data with the game's LaunchOptions set to value; None removes the line."""
-    node = app_nodes(data).get(appid)
+def _edit(data, apps, appid, value):
+    """(start, end, replacement) that gives the game this value, or None when there is nothing to do."""
+    node = apps.get(appid)
     if node is None:
         raise Refused("Steam has no entry for this game yet: open its properties in Steam once, then close Steam")
     opt = child(node.children, KEY)
@@ -163,18 +171,31 @@ def set_option(data, appid, value):
         raise Refused("LaunchOptions is not a value")
     if value is None:
         if opt is None:
-            return data
+            return None
         start = _line_start(data, opt.kstart)
         end = data.find(b"\n", opt.vend + 1)
         if end < 0 or data[opt.vend + 1:end].strip():
             raise Refused("the file is not laid out one entry per line")
-        return data[:start] + data[end + 1:]
+        return start, end + 1, b""
     if opt is not None:
-        return data[:opt.vstart] + escape(value) + data[opt.vend:]
+        return opt.vstart, opt.vend, escape(value)
     start = _line_start(data, node.close)
     newline = b"\r\n" if data[max(0, start - 2):start] == b"\r\n" else b"\n"
     line = data[start:node.close] + b'\t"' + KEY + b'"\t\t"' + escape(value) + b'"' + newline
-    return data[:start] + line + data[start:]
+    return start, start, line
+
+
+def apply_edits(data, edits):
+    out, pos = [], 0
+    for start, end, new in sorted(e for e in edits if e):
+        out += [data[pos:start], new]
+        pos = end
+    return b"".join(out) + data[pos:]
+
+
+def set_option(data, appid, value):
+    """data with the game's LaunchOptions set to value; None removes the line."""
+    return apply_edits(data, [_edit(data, app_nodes(data), appid, value)])
 
 
 # ---- the proposed line ----------------------------------------------------------------------
@@ -408,9 +429,15 @@ class Options:
             if self.read(path) != old:
                 raise Refused("the file changed while it was being edited")
         self.write_atomic(path, new, os.stat(path).st_mode & 0o7777, check)
-        got = self.read(path)
-        if got != new or any(get_option(got, a) != v for a, v in wanted.items()):
-            raise Refused("the file does not read back as written; the previous one is at %s" % backup)
+        try:
+            got = self.read(path)
+            apps = app_nodes(got)
+            good = got == new and all(option_of(got, apps, a) == v for a, v in wanted.items())
+        except (OSError, Refused):
+            good = False
+        if not good:
+            raise ReadBack("The file WAS replaced but does not read back as written. Check it before starting "
+                           "Steam; the previous file is at %s" % backup)
         return backup
 
     def listing(self):
@@ -432,7 +459,7 @@ class Options:
                 g = {"file": path, "appid": app, "name": name, "current": None, "proposed": None, "reason": "",
                      "saved": False, "tool": tools.get(app, ""), "readonly": False}
                 try:
-                    g["current"] = get_option(data, app)
+                    g["current"] = option_of(data, apps, app)
                     if name == gp.fallback_name(app) and not g["current"]:
                         continue                            # not installed and nothing set
                     e = entries.get(path + "\n" + app)
@@ -483,14 +510,15 @@ class Options:
         done, skipped = 0, []
         for p, apps in by_file.items():
             try:
-                old = new = self.read(p)
-                wanted, finished = {}, []
+                old = self.read(p)
+                nodes = app_nodes(old)                  # parsed once, all edits made together
+                wanted, finished, edits = {}, [], []
                 for a in apps:
                     e = entries[p + "\n" + a]
                     try:
-                        cur = get_option(new, a)
+                        cur = option_of(old, nodes, a)
                         if cur == e["applied"]:
-                            new = set_option(new, a, e["original"])
+                            edits.append(_edit(old, nodes, a, e["original"]))
                             wanted[a] = e["original"]
                         elif cur != e["original"]:
                             skipped.append((a, "its options were changed since; left as they are"))
@@ -498,6 +526,7 @@ class Options:
                         finished.append(a)
                     except Refused as why:
                         skipped.append((a, str(why)))
+                new = apply_edits(old, edits)
                 if new != old:
                     self.rewrite(p, old, new, wanted)
                 for a in finished:
@@ -562,7 +591,7 @@ def main(argv=None):
                 print("not restored, %s: %s" % (app, why))
             return 1 if skipped else 0
     except (Refused, OSError) as e:
-        print("refused: %s" % e, file=sys.stderr)
+        print("%s: %s" % ("error" if isinstance(e, ReadBack) else "refused", e), file=sys.stderr)
         return 1
     return 0
 

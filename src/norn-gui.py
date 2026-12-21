@@ -901,13 +901,14 @@ class Win(QMainWindow):
             self.quit_app()
 
     def all_threads(self):
-        return (self.thread, self.hthread, self.cthread, self.sthread, self.cthread2)
+        return (self.thread, self.hthread, self.cthread, self.sthread, self.cthread2, self.launch_page.thread)
 
     def stop_threads(self, wait_ms):
         """Stop taking results and end the worker threads. True if they all ended within wait_ms each."""
         for sig, slot in ((self.worker.ready, self.apply), (self.worker.light_ready, self.apply_light),
                           (self.hworker.ready, self.apply_health), (self.cworker.ready, self.apply_control),
-                          (self.sworker.done, self.set_done), (self.cworker2.ready, self.apply_cache)):
+                          (self.sworker.done, self.set_done), (self.cworker2.ready, self.apply_cache),
+                          (self.launch_page.jobs.done, self.launch_page.job_done)):
             try:
                 sig.disconnect(slot)
             except TypeError:
