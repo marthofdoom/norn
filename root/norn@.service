@@ -1,0 +1,13 @@
+# norn-managed-file
+[Unit]
+Description=Memory, CPU and VRAM priority for games and virtual machine guests (user id %i)
+
+[Service]
+ExecStart=/usr/local/sbin/norn %i
+ExecStopPost=/usr/local/sbin/norn --reset %i
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

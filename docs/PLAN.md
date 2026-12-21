@@ -1,0 +1,38 @@
+# Plan
+
+Goal: console-like priority for games on a Linux desktop that may also run VMs and containers.
+Consistency comes first: steady frame times and stable clocks beat higher peaks. Norn works with Feral
+GameMode, adds what it lacks, and will profile games to keep only the settings that help.
+
+## Phase 1: priority and companions (code written, first real-game test pending)
+- Memory and video-memory protection, CPU weight, out-of-memory order.
+- Companion apps, automatic GameMode registration, and a window to manage them.
+- Disk priority was tried and dropped: the real-time I/O class under mq-deadline can hold back all other I/O on
+  the same disks. It returns only if profiling shows disk contention hurting games.
+
+## Phase 2: Game Mode
+Switched on when a game starts and undone when it exits. Every item has its own toggle.
+- L3 cache: give games the whole cache and hold background work to a small part (resctrl).
+- CPU: keep guests and background work on a few cores; games may use all of them.
+- Pause chosen background jobs and resume them afterwards. Guests are never paused.
+- GPU: full clocks or a fixed, sustainable clock. Raising the power limit is off by default.
+- Health check: Resizable BAR (and which link in the chain blocks it), VRR, missing services. Any item can be
+  marked intentional and is then not flagged. Norn never changes firmware settings or CPU clock limits.
+- The root service accepts only a fixed list of validated settings, over D-Bus with polkit.
+
+## Phase 3: profiling
+- Record: frame times (MangoHud), CPU per thread, L3 use and memory bandwidth, GPU load, clocks and video
+  memory, disk latency, memory stalls.
+- Explain: name the likely limit and show the evidence.
+- Test: change one setting at a time over repeated runs of the same scene. Rank by 1% lows and frame-time
+  variation first, average FPS last, and say "no clear difference" when that is the result.
+- Remember: one profile per game, applied at launch. Suggestions need approval; nothing tunes itself mid-game.
+- Measurement stays outside the game apart from MangoHud, which is off for anti-cheat games unless enabled.
+
+## Phase 4: release
+- Debian package. AMD first; Intel and NVIDIA are marked untested until someone tests them.
+- CI runs the tests against a fake cgroup tree.
+
+## Before each release
+- Settings return to their original values after a normal exit, a game crash and a killed service.
+- Guests stay responsive during a game.

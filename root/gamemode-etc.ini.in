@@ -1,0 +1,7 @@
+; norn-managed-file
+; gamemode only accepts [gpu] settings from /etc. Everything else belongs in the user's own gamemode.ini.
+[gpu]
+; AMD: hold full clocks while a game runs (no overclock); returns to auto afterwards
+apply_gpu_optimisations=accept-responsibility
+gpu_device=@GPU@
+amd_performance_level=high

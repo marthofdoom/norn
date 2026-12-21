@@ -1,0 +1,107 @@
+#!/bin/bash
+# norn-managed-file
+# Root helper: gives gaming.slice (Steam + everything it spawns) and virtual machine / container guests
+# first call on RAM, and gives games priority on CPU and VRAM. Protection must be set on every
+# parent group to count, and parents are root-owned, so this passes down exactly what games are using -
+# no more, otherwise the surplus would also protect browsers, builds etc.
+# Usage: norn UID           run until stopped (the systemd template passes the UID)
+#        norn --reset UID   put back everything this helper writes, then exit (ExecStopPost)
+# Test hooks: CG (cgroup root), ONCE (one pass, then exit), MEMINFO (meminfo file), PGREP (pgrep command),
+#             STATE_DIR (default /run/norn), PROC (default /proc).
+# Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when those groups don't exist.
+CG=${CG:-/sys/fs/cgroup}; ONCE=${ONCE:-}; MEMINFO=${MEMINFO:-/proc/meminfo}; PGREP=${PGREP:-pgrep}
+STATE_DIR=${STATE_DIR:-/run/norn}; PROC=${PROC:-/proc}
+RESET=
+if [ "${1:-}" = --reset ]; then RESET=1; shift; fi
+GAMER_UID=${1:-${GAMER_UID:-}}
+if ! [[ $GAMER_UID =~ ^[0-9]+$ ]] || [ "$GAMER_UID" = 0 ]; then
+    echo "usage: norn [--reset] UID   (a non-root numeric user id)" >&2; exit 2
+fi
+RESERVE=$((8 << 30))      # always leave this much unprotected for the rest of the system
+USERCG=$CG/user.slice/user-$GAMER_UID.slice/user@$GAMER_UID.service
+GAMING=$USERCG/gaming.slice
+PARENTS=("$CG/user.slice" "$CG/user.slice/user-$GAMER_UID.slice" "$USERCG")
+GUESTS=("$CG/qemu.slice" "$CG/lxc")
+STATE=$STATE_DIR/$GAMER_UID.state     # lines: "<file>TAB<original value>", written once, removed on restore
+
+put() { [ -w "$1" ] && echo "$2" 2>/dev/null > "$1"; return 0; }
+num() { local v=0; [ -r "$1" ] && read -r v < "$1"; echo "${v:-0}"; }
+
+dmem_zero() {   # dmem_zero GROUP: lower the VRAM protection of a group to nothing
+    local r _
+    [ -r "$CG/dmem.capacity" ] && [ -d "$1" ] && while read -r r _; do put "$1/dmem.low" "$r 0"; done < "$CG/dmem.capacity"
+}
+parents_reset() {
+    local p
+    for p in "${PARENTS[@]}"; do
+        put "$p/memory.low" 0; put "$p/cpu.weight" 100; dmem_zero "$p"
+    done
+    dmem_zero "$GAMING"
+}
+# Guests: remember each value before first changing it, and never overwrite a remembered one (a restart
+# after a kill must not take our own values for the originals).
+remember() {   # remember FILE
+    [ -r "$1" ] || return 0
+    grep -qsF "$1"$'\t' "$STATE" 2>/dev/null && return 0
+    mkdir -p "$STATE_DIR" && printf '%s\t%s\n' "$1" "$(num "$1")" >> "$STATE"
+}
+guests_restore() {
+    local f v
+    [ -r "$STATE" ] || return 0
+    while IFS=$'\t' read -r f v; do put "$f" "$v"; done < "$STATE"
+    rm -f "$STATE"
+}
+restore_all() { parents_reset; guests_restore; }
+
+if [ -n "$RESET" ]; then restore_all; exit 0; fi
+
+total=$(( $(awk '/^MemTotal:/{print $2}' "$MEMINFO") * 1024 ))
+sleeper=
+cleanup() { [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; restore_all; exit 0; }
+trap cleanup TERM INT
+
+while :; do
+    # Guests: everything they use is protected (their own configured RAM is the limit).
+    guests=0
+    for g in "${GUESTS[@]}"; do
+        [ -d "$g" ] || continue
+        remember "$g/memory.low"; remember "$g/cpu.weight"
+        put "$g/memory.low" max; put "$g/cpu.weight" 300
+        guests=$(( guests + $(num "$g/memory.current") ))
+    done
+    # A guest started from a terminal inherits the desktop apps' OOM score; make it no likelier a victim
+    # than the system. Selected by cgroup, not by process name.
+    if [ -d "$CG/qemu.slice" ]; then
+        while IFS= read -r f; do
+            while read -r pid; do
+                v=$(num "$PROC/$pid/oom_score_adj")
+                (( v > 0 )) && put "$PROC/$pid/oom_score_adj" 0
+            done < "$f"
+        done < <(find "$CG/qemu.slice" -name cgroup.procs 2>/dev/null)
+    fi
+
+    if [ -d "$GAMING" ]; then
+        # RAM: games + desktop session (compositor, audio), capped so the system keeps RESERVE.
+        want=$(( $(num "$GAMING/memory.current") + $(num "$USERCG/session.slice/memory.current") ))
+        cap=$(( total - guests - RESERVE )); (( cap < 0 )) && cap=0
+        (( want > cap )) && want=$cap
+        # CPU: outrank guests and system services only while a game is actually running.
+        weight=100
+        "$PGREP" -u "$GAMER_UID" -f '/reaper SteamLaunch ' >/dev/null && weight=1000
+        for p in "${PARENTS[@]}"; do
+            put "$p/memory.low" "$want"; put "$p/cpu.weight" "$weight"
+            grep -qsw dmem "$p/cgroup.subtree_control" || put "$p/cgroup.subtree_control" +dmem
+        done
+        # VRAM: evict other apps' buffers before the game's.
+        if [ -r "$GAMING/dmem.current" ]; then
+            while read -r region used; do
+                put "$GAMING/dmem.low" "$region max"
+                for p in "${PARENTS[@]}"; do put "$p/dmem.low" "$region $used"; done
+            done < "$GAMING/dmem.current"
+        fi
+    else
+        parents_reset
+    fi
+    [ -n "$ONCE" ] && break
+    sleep 5 & sleeper=$!; wait "$sleeper"; sleeper=
+done

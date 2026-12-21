@@ -1,0 +1,11 @@
+# norn-managed-file
+[Unit]
+Description=Keep Steam games and companion apps in gaming.slice and registered with GameMode
+
+[Service]
+ExecStart=%h/.local/bin/norn-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

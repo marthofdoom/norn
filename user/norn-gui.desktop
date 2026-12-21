@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Norn
+Comment=See what gets gaming priority and manage companion apps
+Exec=@BINDIR@/norn-gui
+Icon=applications-games
+Terminal=false
+Categories=Game;Settings;
+# norn-managed-file
