@@ -1,14 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-21
+
+Nothing in this release has been tested with a real game.
 
 - Launch page: shows each game's Steam launch options and the line that adds `norn-run`; applies and restores it only
-  while Steam is closed, with a backup.
-- `norn-run`: a chosen core layout (all threads unless you choose) and, if switched on, frame-rate lines from Wine; starts
+  while Steam is closed, with a backup. The `norn-options` command does the same from a terminal.
+- `norn-run`: a chosen core layout (all threads unless you choose; nothing chooses one by itself) and, if switched on,
+  frame-rate lines from Wine; starts
   the game unchanged if anything goes wrong. `norn-setup --user` writes it to `~/.local/bin`; it keeps games starting
   after Norn is removed.
 - Health page: BORE, NTsync loaded at boot, and what is in effect for running games.
-- Not tested with a real game.
+- Frame times (experimental, off by default): one switch on the Launch page; the watcher stores each game's average frame
+  rate from Wine's debug output (1% lows and stutters only with a Proton that has the frametime channel), shown in the
+  Cache tab. Nothing is loaded into the game.
 
 ## 0.1.0 - 2026-12-21
 

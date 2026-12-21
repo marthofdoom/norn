@@ -313,7 +313,7 @@ class Exec(Base):
     def test_time_limit_striking_late(self):
         """At the disarm, after the affinity was set: the command still runs, unchanged and unrestricted."""
         cpus = sorted(os.sched_getaffinity(0))
-        r = self.script("n.make_plan = lambda a, e: {'env': {b'MY': b'changed'}, 'cpus': {%d}, 'frames': None}\n"
+        r = self.script("n.make_plan = lambda a, e: {'env': {b'MY': b'changed'}, 'cpus': {%d}, 'frames': None, 'stale': None}\n"
                         "real = signal.setitimer\n"
                         "def timer(which, value, *a):\n"
                         "    if value == 0 and not timer.hit:\n"

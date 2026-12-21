@@ -65,7 +65,8 @@ With nothing configured, `norn-run` changes nothing about the game. Synchronisat
   which includes DXVK and VKD3D
   ([dlls/win32u/vulkan.c](https://github.com/ValveSoftware/wine/blob/proton_11.0/dlls/win32u/vulkan.c), `TRACE_ON(fps)`).
 
-With `"measure_frames": true` (off by default), and only for a known Proton build:
+With `"measure_frames": true` (off by default; the "Measure frame rates" box on the Launch page), and only for a known
+Proton build:
 
 - `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
   plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
@@ -89,7 +90,9 @@ unchanged,
 for example `1234.567890:0020:0024:trace:fps:win32u_vkQueuePresentKHR 0x... @ approx 59.94fps, total 60.01fps`
 (the time is Wine's performance counter in seconds, then process and thread). The file is emptied when the game
 starts. Beyond 1 MiB it is renamed to `<AppId>.log.1` (replacing the previous one) and a new file is started, so
-reopen it when its inode changes. No file or no new lines means no measurement, not 0 fps.
+reopen it when its inode changes. No file or no new lines means no measurement, not 0 fps. A start through `norn-run`
+that is not measured removes the file and its older copy, and the watcher ignores a file that nothing wrote to during the
+session. For a non-Steam shortcut the AppId is the upper half of `SteamGameId`.
 
 ## Not set
 

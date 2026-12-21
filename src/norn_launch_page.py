@@ -4,8 +4,8 @@ and the core layout of a game. All file work is in norn_steamopts; nothing is wr
 import shlex
 
 from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QTreeWidget, QTreeWidgetItem,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import norn_launch
 import norn_layout as nl
@@ -20,6 +20,10 @@ LAYOUTS = (("Default", None), ("All threads", nl.ALL), ("One thread per physical
 NEEDS_INSTALL = ("The Launch page needs the installed version of Norn (the Debian package, or install.sh from the source). "
                  "This sandboxed window cannot see Steam's settings, and it asks for no permission to.")
 NOT_MEASURED = "not measured: this game has its own WINEDEBUG setting"
+MEASURE_NOTE = ("Off unless you tick it. For games started through norn-run with a recognised Proton, Norn asks Wine "
+                "(WINEDEBUG) to write its own debug output about frames. Nothing is loaded into the game. You get the "
+                "average frame rate only, unless the Proton build has the frametime channel (stock Proton does not). "
+                "Each game's last result is in the Cache tab. Not tested with a real game.")
 NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
 COLUMNS = ("Game", "Proton", "Current launch options", "State")
 
@@ -91,6 +95,11 @@ class LaunchPage(QWidget):
             lay.addStretch(1)
             return
         lay.addWidget(QLabel(NOTE, wordWrap=True))
+        self.measure_box = QCheckBox("Measure frame rates (all games)")
+        self.measure_box.setChecked(self.measuring())
+        self.measure_box.clicked.connect(self.save_measure)
+        lay.addWidget(self.measure_box)
+        lay.addWidget(QLabel(MEASURE_NOTE, wordWrap=True))
         self.banner = QLabel(wordWrap=True)
         lay.addWidget(self.banner)
         self.view = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True, uniformRowHeights=True)
@@ -185,6 +194,7 @@ class LaunchPage(QWidget):
         keep = self.selected()
         keep = keep and (keep["file"], keep["appid"])
         self.loaded = True
+        self.measure_box.setChecked(self.measuring())
         if message is not None:
             self.message.setText(message)
         self.banner.setText(STEAM_OPEN if self.open else "" if games else "No Steam launch settings were found.")
@@ -258,6 +268,17 @@ class LaunchPage(QWidget):
             return cfg["games"].get(appid, {}).get("layout"), cfg["layout"]
         except (OSError, ValueError, AttributeError):
             return None, None
+
+    def save_measure(self, on):
+        try:
+            cfg = norn_launch.load_config(self.config)
+            cfg["measure_frames"] = bool(on)
+            norn_launch.save_config(cfg, self.config)
+            self.message.setText("Saved. It takes effect at the next start of a game, through norn-run.")
+        except (OSError, ValueError, AttributeError) as e:
+            self.message.setText("Could not save: the launch settings file is unreadable (%s)." % e)
+        self.measure_box.setChecked(self.measuring())
+        self.show_selected()
 
     def save_layout(self, *_):
         g = self.selected()

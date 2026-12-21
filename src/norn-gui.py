@@ -37,6 +37,8 @@ CACHE_NOTE = ("Norn notes which parts of a game's files get loaded during a sess
 CACHE_COLUMNS = ("Game", "Sessions\nlearned", "Profile\nsize", "Last preload", "Hit rate\n(upper est.)",
                  "Faults, first 3 min\nwith / without", "Data read, first 3 min\nwith / without",
                  "Storage wait")
+FRAME_COLUMNS = ("Game (last session)", "Average", "1% low", "0.1% low", "Stutters", "Length", "Norn features")
+FRAME_KEYS = ("name", "avg", "low1", "low01", "stutters", "length", "features")
 TRAY_HINT = "Norn is still running in the tray. Use Quit in the tray menu to close it."
 ACTIVE_COLUMNS = ("Name", "PID", "Source", "GameMode", "Nice", "CPU weight", "OOM adj", "RAM")
 GAME_MODE_NOTE = "Which jobs, how many cores and how much cache are set in /etc/norn.conf."
@@ -488,6 +490,12 @@ class Win(QMainWindow):
         bar.addWidget(self.forget_btn)
         bar.addStretch(1)
         lay.addLayout(bar)
+        self.frame_title = self.heading("Frame times")          # shown only once something was recorded
+        self.frame_view = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True, uniformRowHeights=True)
+        self.frame_view.setHeaderLabels(FRAME_COLUMNS)
+        for x in (self.frame_title, self.frame_view):
+            lay.addWidget(x)
+            x.setVisible(False)
         lay.addWidget(self.heading("L3 cache shares now"))
         self.l3_label = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.l3_label)
@@ -551,6 +559,19 @@ class Win(QMainWindow):
         hdr.setMinimumSectionSize(60)
         self.cache_view.setUpdatesEnabled(True)
         self.render_cache_detail()
+        self.render_frames(d.get("frames") or [])
+
+    def render_frames(self, rows):
+        self.frame_view.clear()
+        for r in rows:
+            it = QTreeWidgetItem([r[k] for k in FRAME_KEYS])
+            for col in range(len(FRAME_KEYS)):
+                it.setToolTip(col, r["note"])
+            self.frame_view.addTopLevelItem(it)
+        for col in range(len(FRAME_KEYS)):
+            self.frame_view.resizeColumnToContents(col)
+        self.frame_title.setVisible(bool(rows))
+        self.frame_view.setVisible(bool(rows))
 
     def render_cache_detail(self):
         it = self.cache_view.currentItem()

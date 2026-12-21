@@ -403,6 +403,9 @@ class UserInstall(Base):
         self.assertEqual(c[-2:], ["systemctl --user enable norn-watch.service",
                                   "systemctl --user restart norn-watch.service"])
         self.assertTrue(os.path.exists(self.home + "/.local/lib/norn/norn_common.py"))
+        for n in ("norn_framelog.py", "norn_launch.py", "norn-watch.py"):
+            self.assertTrue(os.path.exists(self.home + "/.local/lib/norn/" + n), n)
+        self.assertFalse(os.path.exists(self.home + "/.local/lib/norn/frame_capture.py"))
         r = self.sh("--user", "uninstall")
         self.assertEqual(r.returncode, 0, r.stderr)
         left = [os.path.join(d, f) for d, _, fs in os.walk(self.home) for f in fs]

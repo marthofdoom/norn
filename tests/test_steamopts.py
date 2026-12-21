@@ -291,6 +291,20 @@ class Page(Files):
         self.assertEqual([x.text() for x in w.findChildren(QLabel)], [page.NEEDS_INSTALL])
         self.assertEqual(w.findChildren(QPushButton), [])
 
+    def test_the_measuring_switch(self):
+        w = self.page()
+        self.assertFalse(w.measure_box.isChecked())                             # off unless asked for
+        self.assertFalse(os.path.exists(self.tmp + "/launch.json"))
+        for on in (True, False):
+            w.measure_box.click()
+            self.assertEqual(page.norn_launch.load_config(self.tmp + "/launch.json")["measure_frames"], on)
+        self.put(self.tmp + "/launch.json", b"{oops")
+        w.measure_box.click()
+        self.assertFalse(w.measure_box.isChecked())
+        self.assertIn("Could not save", w.message.text())
+        with open(self.tmp + "/launch.json", "rb") as f:
+            self.assertEqual(f.read(), b"{oops")
+
     def test_own_winedebug_is_reported_as_not_measured(self):
         self.put(self.cfg, vdf({"10": ['"LaunchOptions"\t\t"WINEDEBUG=+seh %command%"']}))
         self.assertIn(page.NOT_MEASURED, self.page(measure_frames=True).detail.text())

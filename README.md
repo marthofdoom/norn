@@ -55,7 +55,7 @@ Non-Steam shortcuts and Flatpak Steam are shown but not written. `norn-run` is s
 or `./install.sh --user`; both also provide the `norn-options` command.
 
 `norn-run %command%` applies a game's core layout (all threads by default) and, if switched on, records its frame
-rate. It starts the game unchanged if anything goes wrong. The Health page reports BORE, NTsync and, for running
+rate (see "Frame times"). Nothing chooses a core layout by itself yet: an automatic choice is planned. It starts the game unchanged if anything goes wrong. The Health page reports BORE, NTsync and, for running
 games, what is actually in effect. Rules and sources: [docs/LAUNCH-RULES.md](docs/LAUNCH-RULES.md).
 
 ## Requirements
@@ -72,7 +72,7 @@ only) and `install.sh` from the source. Nothing has been tested with a real game
 
 ### Debian package
 
-`norn_0.1.0-1_all.deb` (build it with `packaging/build-deb.sh OUTDIR`) contains everything: the root service
+`norn_0.2.0-1_all.deb` (build it with `packaging/build-deb.sh OUTDIR`) contains everything: the root service
 (`norn@UID`), the switches service with its D-Bus and polkit files, the watcher, the window (`/usr/bin/norn`), the tray
 icon, the desktop and AppStream files, the icons and `/etc/norn.conf` (a conffile, every game mode feature off). Programs are
 in `/usr/libexec/norn`, units in `/usr/lib/systemd`, D-Bus and polkit files in `/usr/share`.
@@ -85,7 +85,7 @@ priority, memory protection and window work without it (only the GameMode regist
 `python3-pyqt6.qtsvg`, which draws the tray icon from its own file (Qt's SVG plugin is the fallback).
 
 ```
-sudo apt install ./norn_0.1.0-1_all.deb
+sudo apt install ./norn_0.2.0-1_all.deb
 sudo norn-setup YOURNAME                # enables norn@UID, writes the sysctl file and /etc/gamemode.ini (only if absent or ours)
 sudo norn-setup YOURNAME --game-mode    # the same, and turns the core split and cache split on in /etc/norn.conf
 norn-setup --user                       # as yourself: the watcher service, the systemd drop-ins and ~/.local/bin/norn-run
@@ -117,7 +117,7 @@ only changes a copy that carries the marker line.
 ```
 sudo ./install.sh uninstall             # from the source folder you installed from
 ./install.sh --user uninstall           # as yourself
-sudo apt install ./norn_0.1.0-1_all.deb
+sudo apt install ./norn_0.2.0-1_all.deb
 sudo norn-setup YOURNAME && norn-setup --user
 ```
 
@@ -260,6 +260,26 @@ numbers shown are major page faults and bytes read in the first 3 minutes with a
 Limits. Software cannot choose what the L3 cache holds, only how it is shared between groups (above); this feature fills the page cache in RAM, not the CPU caches. It reads
 files, so it can only help a game that is limited by loading them, and it can do nothing for a game limited by its engine. The files are listed as a stream and only those with cached or profiled pieces are kept. A whole session over 350,000 generated one-page files (real child, first scan and exit scan) took 97 MiB peak memory and about 21.5 s of CPU when 10% were cached at the start, and 108 MiB and 21.6 s of CPU with every file cached (a warm start adds no probable pieces). A full scan of 200,000 small files took about 4.3 s of CPU on the
 development machine (three scans per session, in the low-priority process). It has not been tested with a real game.
+
+## Frame times (experimental)
+
+For games run through Proton, Norn can note per session the average frame rate, 1% and 0.1% low, stutters and length,
+listed in the window's Cache tab. It uses only what Wine itself writes when asked through `WINEDEBUG`: nothing of
+Norn's is loaded into or attached to the game. It is off until you tick "Measure frame rates" on the Launch page, works
+only for games whose launch options use `norn-run` and whose Proton build is recognised, and the results are recorded by
+the watcher. A game with its own `WINEDEBUG` is not measured. Not tested with a real game.
+
+- Every frame needs a Proton with the `frametime` debug channel, which stock Proton does not have yet.
+- Other Protons give Wine's `fps` lines: the average only.
+- Otherwise, and for native Linux games: not measured.
+- 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times. Stutter: a
+  frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are pauses.
+- With several windows: of those with enough frames and at least a tenth of the longest one's time, the one that
+  started last counts, so that a launcher does not.
+- "preload" means files were preloaded during the session; "preload enabled" only that the setting was on.
+- After 10.7 days without a reboot Wine's time stamps overflow. Norn decodes them when that can be done for certain.
+- Developers: `tools/frame-times.py LOG [--mangohud FILE.csv]` judges a log. `tools/frame-capture.sh` and
+  `tools/frame-analyze.py` are an experiment in guessing frames from kernel events; Norn does not use them.
 
 ## Switches in the window
 

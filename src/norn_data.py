@@ -8,6 +8,7 @@ import os
 
 import norn_cache
 import norn_common as gp
+import norn_framelog
 import norn_health
 from norn_version import VERSION
 
@@ -129,6 +130,10 @@ class DirectData:
             d = {"rows": norn_cache.summaries(), "avail": norn_cache.cachestat_probe(), "settings": st}
         except Exception as e:
             d = {"rows": [], "avail": "could not read: %r" % (e,), "settings": st}
+        try:
+            d["frames"] = norn_framelog.rows()
+        except Exception:
+            d["frames"] = []
         return normal(d)
 
     def processes(self):

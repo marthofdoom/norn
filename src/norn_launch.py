@@ -131,6 +131,8 @@ def frames_path(env, appid):
     run = env.get(b"XDG_RUNTIME_DIR")
     if not run or not appid or not appid.isdigit():
         return None
+    if int(appid) >= 1 << 32:                   # a non-Steam shortcut's SteamGameId carries the AppId in its upper half
+        appid = str(int(appid) >> 32)
     return os.path.join(os.fsdecode(run), "norn", "wine-fps", appid + ".log")
 
 
@@ -216,10 +218,11 @@ def winedebug_with_fps(env, proton):
 
 
 def make_plan(argv, env, sys_root="/sys", config=None):
-    """What to change: {"env": {bytes: bytes}, "cpus": set or None, "frames": (path, keep) or None, "why": [...]}.
+    """What to change: {"env": {bytes: bytes}, "cpus": set or None, "frames": (path, keep) or None,
+    "stale": path or None (the frame log of an earlier start when this one is not measured), "why": [...]}.
     Reads only; raises on anything broken."""
     import norn_layout as nl
-    out = {"env": {}, "cpus": None, "frames": None, "why": []}
+    out = {"env": {}, "cpus": None, "frames": None, "stale": None, "why": []}
     if env.get(MARK_ENV) or nonzero(env.get(b"NORN_DISABLE", b"")):
         return out
     cfg = load_config(config)
@@ -244,12 +247,14 @@ def make_plan(argv, env, sys_root="/sys", config=None):
             if known:                           # unknown builds and native games get the affinity only
                 out["env"][b"WINE_CPU_TOPOLOGY"] = got[1].encode()
 
-    if cfg["measure_frames"] and known:
-        path = frames_path(env, appid)
-        value = winedebug_with_fps(env, proton) if path else None
+    path = frames_path(env, appid)
+    if path and cfg["measure_frames"] and known:
+        value = winedebug_with_fps(env, proton)
         if value is not None:
             out["env"][b"WINEDEBUG"] = value
             out["frames"] = (path, MARKERS)
+    if not out["frames"]:
+        out["stale"] = path
     return out
 
 
@@ -397,6 +402,12 @@ def prepare(argv, env):
     _arm(LIMIT_S)
     p = make_plan(argv, env)
     add = dict(p["env"])
+    if p["stale"]:                              # or the watcher would take the old lines for this start's
+        for old in (p["stale"], p["stale"] + ".1"):
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
     if p["frames"]:
         try:
             if not std_fds_open():              # our pipe would take the place of a closed one

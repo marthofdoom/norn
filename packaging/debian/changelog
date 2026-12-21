@@ -1,3 +1,12 @@
+norn (0.2.0-1) unstable; urgency=medium
+
+  * Launch page and norn-options for Steam launch options, norn-run with a
+    core layout per game, more health checks.
+  * Frame rates from Wine's debug output (experimental, off by default).
+  * Not tested with a real game.
+
+ -- marthofdoom <42224588+marthofdoom@users.noreply.github.com>  Mon, 21 Dec 2026 18:00:00 +0000
+
 norn (0.1.0-1) unstable; urgency=medium
 
   * Initial release: priority for games and companion apps, game mode

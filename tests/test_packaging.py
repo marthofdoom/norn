@@ -24,8 +24,11 @@ class Versions(unittest.TestCase):
         self.assertRegex(read("packaging/io.github.marthofdoom.norn.metainfo.xml"), r'<release version="%s"' % re.escape(VERSION))
         self.assertIn("tag: v%s" % VERSION, read("packaging/flatpak/io.github.marthofdoom.norn.yml"))
         self.assertIn("## %s" % VERSION, read("CHANGELOG.md"))
-        self.assertIn("norn.1", read("packaging/debian/norn.manpages"))
-        self.assertIn('norn %s' % VERSION, read("packaging/debian/norn.1"))
+        pages = [n for n in os.listdir(os.path.join(R, "packaging/debian")) if n.endswith(".1")]
+        self.assertEqual(sorted(read("packaging/debian/norn.manpages").split()), sorted("debian/" + n for n in pages))
+        for n in pages:
+            self.assertIn('"norn %s"' % VERSION, read("packaging/debian", n), n)
+        self.assertEqual(set(re.findall(r"norn_([0-9.]+)-1_all\.deb", read("README.md"))), {VERSION})
 
 
 class Debian(unittest.TestCase):

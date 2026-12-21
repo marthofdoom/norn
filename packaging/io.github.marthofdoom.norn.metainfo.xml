@@ -33,6 +33,12 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-21">
+      <description>
+        <p>Launch page for Steam launch options with norn-run (core layout per game), optional frame rates from Wine's
+        debug output, more health checks. Not tested with a real game.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-21">
       <description>
         <p>First release: priority for games and companion apps, game mode switches, health check, RAM cache per game,

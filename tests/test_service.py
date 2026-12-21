@@ -51,7 +51,7 @@ class Service(unittest.TestCase):
         self.assertEqual(c["settings"], {"enabled": True, "limit_gib": None})
         self.assertEqual(c["rows"], [])
         self.assertEqual(self.data.processes(), [["SimHub", "/opt/simhub/SimHub"]])    # no interpreter, no bare init
-        self.assertEqual(self.data.version(), "0.1.0")
+        self.assertEqual(self.data.version(), norn_data.VERSION)
 
     def test_similar_hint(self):
         r = self.data.similar("simhu")
@@ -154,7 +154,7 @@ class RealWatcher(unittest.TestCase):
             end = time.monotonic() + 15
             while True:
                 try:
-                    self.assertEqual(data.version(), "0.1.0")
+                    self.assertEqual(data.version(), norn_data.VERSION)
                     break
                 except norn_data.WatchMissing:
                     self.assertLess(time.monotonic(), end, "the service never appeared")
