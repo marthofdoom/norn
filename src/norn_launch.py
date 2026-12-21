@@ -179,13 +179,16 @@ def has_frametime(directory):
     return found
 
 
-def has_channel(value, name):
-    return any(t.endswith(b"+" + name) for t in (value or b"").split(b","))
+def own_winedebug(value):
+    """True when a WINEDEBUG value (bytes) turns anything on: any entry that is not a plain "-channel" or
+    "class-channel" switch-off."""
+    return any(not re.fullmatch(rb"(?:[^:,]*:)?(?:fixme|err|warn|trace)?-[^+-]+", t)
+               for t in value.split(b",") if t)
 
 
 def winedebug_with_fps(env, proton):
     """The new WINEDEBUG value (bytes) that adds the frame channels, or None when the user's own choice or log
-    would be touched."""
+    would be touched: a WINEDEBUG of theirs that turns anything on is never added to."""
     if nonzero(env.get(b"PROTON_LOG", b"")):
         return None                             # Proton sends Wine's output to the user's log file then
     settings = _read(os.path.join(proton["dir"], "user_settings.py"))
@@ -197,9 +200,9 @@ def winedebug_with_fps(env, proton):
     cur = env.get(b"WINEDEBUG")
     if cur is None:
         return b",".join([b"-all"] + [b"+" + c for c in channels])      # -all is Proton's own default
-    if not cur or any(t.endswith(b"-" + c) for t in cur.split(b",") for c in channels):
+    if not cur or own_winedebug(cur) or any(t.endswith(b"-" + c) for t in cur.split(b",") for c in channels):
         return None
-    return b",".join([cur] + [b"+" + c for c in channels if not has_channel(cur, c)])
+    return b",".join([cur] + [b"+" + c for c in channels])
 
 
 def make_plan(argv, env, sys_root="/sys", config=None):
@@ -236,8 +239,7 @@ def make_plan(argv, env, sys_root="/sys", config=None):
         value = winedebug_with_fps(env, proton) if path else None
         if value is not None:
             out["env"][b"WINEDEBUG"] = value
-            cur = env.get(b"WINEDEBUG")         # lines the user asked for stay in their output too
-            out["frames"] = (path, tuple(m for m in MARKERS if not has_channel(cur, m.strip(b":"))))
+            out["frames"] = (path, MARKERS)
     return out
 
 

@@ -1,6 +1,8 @@
 """The window's Launch page: Steam launch options per game, the proposed line with norn-run, apply and restore,
 and the core layout of a game. All file work is in norn_steamopts; nothing is written without a click."""
 # norn-managed-file
+import shlex
+
 from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
@@ -15,6 +17,7 @@ STEAM_OPEN = "Steam is running: exit it completely (Steam menu, Exit) to apply o
 # None: no setting of this game's own; 0: the number in the spin box
 LAYOUTS = (("Default", None), ("All threads", nl.ALL), ("One thread per physical core", nl.PHYSICAL),
            ("This many cores:", 0))
+NOT_MEASURED = "not measured: this game has its own WINEDEBUG setting"
 NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
 COLUMNS = ("Game", "Proton", "Current launch options", "State")
 
@@ -29,6 +32,16 @@ def state_text(g):
 
 def diff_text(old, new):
     return "- %s\n+ %s" % (old or "(no launch options)", new)
+
+
+def sets_own_winedebug(line):
+    """Whether these launch options set a WINEDEBUG that turns something on (norn-run then does not measure)."""
+    try:
+        words = shlex.split(line or "")
+    except ValueError:
+        return False
+    before = words[:words.index("%command%")] if "%command%" in words else []
+    return any(w.startswith("WINEDEBUG=") and norn_launch.own_winedebug(w[10:].encode()) for w in before)
 
 
 def layout_name(layout):
@@ -221,7 +234,15 @@ class LaunchPage(QWidget):
         effective = own or inherited or nl.ALL
         if not g.get("shortcut") and effective != nl.ALL and nl.plan(effective, *self.topology) is None:
             lines.append(NO_EFFECT)
+        if sets_own_winedebug(g["current"]) and self.measuring():
+            lines.append(NOT_MEASURED)
         self.detail.setText("\n\n".join(lines))
+
+    def measuring(self):
+        try:
+            return norn_launch.load_config(self.config)["measure_frames"]
+        except (OSError, ValueError, AttributeError):
+            return False
 
     def settings(self, appid):
         """(the game's own layout, the one for all games), each None when not set."""

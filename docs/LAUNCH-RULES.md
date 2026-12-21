@@ -70,10 +70,11 @@ With `"measure_frames": true` (off by default), and only for a known Proton buil
 - `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
   plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
   remembered in `~/.cache/norn/wine-channels.json`). No public build examined has it.
-- `microsecs` and `pid` change the header of every Wine message. With the default `-all` there are none; if your own
-  `WINEDEBUG` lets messages through, they gain a time and a process number.
+- If your own `WINEDEBUG` turns anything on (any entry other than a switch-off such as `-all` or `fixme-all`, `+fps`
+  included), nothing is measured for that launch, so your log never changes. The Launch page says so when the
+  setting is in the game's launch options.
 - A small filter process behind the game's standard error copies the frame lines to a file and passes everything
-  else on. Frame lines of a channel you asked for yourself are passed on as well.
+  else on.
 - Nothing is added when `PROTON_LOG` is set, `WINEDEBUG` is empty or turns one of these channels off,
   `user_settings.py` sets `WINEDEBUG` or `PROTON_LOG`, or standard input, output or error is closed.
 - **If the filter process is killed on its own** (out of memory, or by hand), the game's next write to standard error

@@ -280,6 +280,14 @@ class Page(Files):
         self.assertFalse(w.apply_btn.isEnabled() or w.restore_btn.isEnabled())
         self.assertIn("Steam is running", w.banner.text())
 
+    def test_own_winedebug_is_reported_as_not_measured(self):
+        self.put(self.cfg, vdf({"10": ['"LaunchOptions"\t\t"WINEDEBUG=+seh %command%"']}))
+        self.assertIn(page.NOT_MEASURED, self.page(measure_frames=True).detail.text())
+        self.assertNotIn(page.NOT_MEASURED, self.page(measure_frames=False).detail.text())
+        for line, own in (("WINEDEBUG=-all %command%", False), ('WINEDEBUG="fixme-all,+x" %command%', True),
+                          ("%command% WINEDEBUG=+seh", False), (None, False)):
+            self.assertEqual(page.sets_own_winedebug(line), own, line)
+
     def test_inherited_and_ineffective_layouts(self):
         w = self.page(layout="physical")
         self.assertEqual(w.layout_box.currentText(), "Default: one thread per physical core (from the settings file)")

@@ -160,10 +160,14 @@ class Plan(Base):
             p = self.make(argv, **{var: "2:0,1"})
             self.assertIsNone(p["cpus"])
             self.assertNotIn(b"WINE_CPU_TOPOLOGY", p["env"])
-        self.assertEqual(self.make(argv, WINEDEBUG="+loaddll")["env"][b"WINEDEBUG"],
-                         b"+loaddll,+microsecs,+pid,+fps")
-        p = self.make(argv, WINEDEBUG="-all,+fps")
-        self.assertEqual((p["env"][b"WINEDEBUG"], p["frames"][1]), (b"-all,+fps,+microsecs,+pid", (b":frametime:",)))
+        for val in ("-all", "fixme-all", "-all,err-ntdll,warn-seh"):
+            p = self.make(argv, WINEDEBUG=val)
+            self.assertEqual((p["env"][b"WINEDEBUG"], p["frames"][1]),
+                             (val.encode() + b",+microsecs,+pid,+fps", nlr.MARKERS), val)
+        for val in ("+loaddll", "-all,+fps", "warn+seh", "-all,trace+x", "relay", "fixme-all,game.exe:+tid"):
+            p = self.make(argv, WINEDEBUG=val)
+            self.assertNotIn(b"WINEDEBUG", p["env"], val)
+            self.assertIsNone(p["frames"], val)
         for var, val in (("WINEDEBUG", "-fps"), ("PROTON_LOG", "1")):
             self.assertIsNone(self.make(argv, **{var: val})["frames"], var)
         self.assertEqual(self.make(argv, NORN_DISABLE="1")["cpus"], None)
