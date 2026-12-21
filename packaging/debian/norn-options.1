@@ -1,0 +1,20 @@
+.TH NORN-OPTIONS 1 "December 2026" "norn 0.1.0" "User Commands"
+.SH NAME
+norn\-options \- add norn\-run to Steam launch options, and take it out again
+.SH SYNOPSIS
+.B norn\-options list
+.br
+.B norn\-options apply
+.I APPID
+.br
+.B norn\-options restore
+.RI [ APPID | \-\-all ]
+.SH DESCRIPTION
+\fBlist\fR shows each game's launch options and the proposed line. \fBapply\fR writes that line for one game and
+\fBrestore\fR puts the previous one back. Both write only while Steam is not running, keep a backup, and need
+~/.local/bin/norn\-run (see
+.BR norn\-setup (1)).
+Non\-Steam shortcuts and Flatpak Steam are shown but not written.
+.SH SEE ALSO
+.BR norn (1),
+.BR norn\-setup (1)

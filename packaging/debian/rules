@@ -20,6 +20,7 @@ override_dh_auto_install:
 	install -m 755 root/norn root/norn-control $(LIBEXEC)/
 	install -D -m 755 packaging/norn-setup $(D)/usr/bin/norn-setup
 	printf '#!/bin/sh\nexec /usr/bin/python3 /usr/libexec/norn/norn-gui.py "$$@"\n' | install -m 755 /dev/stdin $(D)/usr/bin/norn
+	printf '#!/bin/sh\nexec /usr/bin/python3 /usr/libexec/norn/norn_steamopts.py "$$@"\n' | install -m 755 /dev/stdin $(D)/usr/bin/norn-options
 	# system units, with the installed paths
 	install -D -m 644 root/norn-control.service $(UNITS)/system/norn-control.service
 	sed -i 's|/usr/local/libexec/norn-control|/usr/libexec/norn/norn-control|' $(UNITS)/system/norn-control.service

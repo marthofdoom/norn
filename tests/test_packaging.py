@@ -49,6 +49,14 @@ class Debian(unittest.TestCase):
             self.assertIn(dep, c)
         self.assertEqual(read("packaging/debian/source/format").strip(), "3.0 (quilt)")
 
+    def test_both_install_methods_offer_the_same_commands(self):
+        rules, installsh = read("packaging/debian/rules"), read("install.sh")
+        for cmd, prog in (("norn-options", "norn_steamopts.py"),):
+            self.assertIn("$(D)/usr/bin/%s\n" % cmd, rules)
+            self.assertIn("/usr/libexec/norn/%s " % prog, rules)
+            self.assertIn('"$bin/%s"' % cmd, installsh)
+            self.assertIn("debian/%s.1\n" % cmd, read("packaging/debian/norn.manpages"))
+
     def test_the_package_ships_no_file_that_launch_options_name(self):
         rules = read("packaging/debian/rules")
         self.assertNotIn("norn-run", rules)                             # norn-setup --user writes it, per user
@@ -172,6 +180,10 @@ class BuiltDeb(unittest.TestCase):
             r = subprocess.run([root + "/usr/bin/norn-setup", "--user"], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             game = [t + "/home/.local/bin/norn-run", "sh", "-c", 'echo "${NORN_RUN_ACTIVE:-no}"']
+            r = subprocess.run(["sh", "-n", root + "/usr/bin/norn-options"])
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(os.access(root + "/usr/bin/norn-options", os.X_OK))
+            self.assertTrue(os.path.exists(root + "/usr/share/man/man1/norn-options.1.gz"))
             run = lambda: subprocess.run(game, env=env, capture_output=True, text=True, timeout=30).stdout
             self.assertEqual(run(), "1\n")
             shutil.rmtree(root)

@@ -52,7 +52,7 @@ In Norse myth the Norns decide what each being is given. This one decides which 
 The **Launch** page (or `norn-options list`) shows each game's Steam launch options and the line that adds `norn-run`
 to them. Nothing is written until you click Apply, only while Steam is closed, with a backup and a Restore button.
 Non-Steam shortcuts and Flatpak Steam are shown but not written. `norn-run` is set up by `norn-setup --user` (package)
-or `./install.sh --user`; `norn-options` comes with `install.sh` only.
+or `./install.sh --user`; both also provide the `norn-options` command.
 
 `norn-run %command%` applies a game's core layout (all threads by default) and, if switched on, records its frame
 rate. It starts the game unchanged if anything goes wrong. The Health page reports BORE, NTsync and, for running
