@@ -16,3 +16,6 @@ with open(_iso + "/cache.json", "w") as _f:
     json.dump({"enabled": False}, _f)
 os.environ["NORN_CACHE_CONFIG"] = _iso + "/cache.json"
 os.environ["NORN_CACHE_DIR"] = _iso + "/cache"
+os.environ["FRAME_DIR"] = _iso + "/run-frames"
+os.environ["NORN_FRAMES_STATE"] = _iso + "/frames"
+os.environ["NORN_WINE_FPS_DIR"] = _iso + "/wine-fps"

@@ -171,6 +171,25 @@ Limits. Software cannot choose what the L3 cache holds, only how it is shared be
 files, so it can only help a game that is limited by loading them, and it can do nothing for a game limited by its engine. The files are listed as a stream and only those with cached or profiled pieces are kept. A whole session over 350,000 generated one-page files (real child, first scan and exit scan) took 97 MiB peak memory and about 21.5 s of CPU when 10% were cached at the start, and 108 MiB and 21.6 s of CPU with every file cached (a warm start adds no probable pieces). A full scan of 200,000 small files took about 4.3 s of CPU on the
 development machine (three scans per session, in the low-priority process). It has not been tested with a real game.
 
+## Frame times (experimental, off)
+
+With `FRAME_TIMES=on` in `/etc/norn.conf` the helper notes, per game session, the average frame rate, 1% and 0.1% low,
+stutters and length, and the window's Cache tab lists the last session of each game. Nothing is loaded into or attached
+to the game and its memory is not read: the helper reads two kernel events (GPU jobs queued, and one graphics ioctl)
+through a trace instance of its own, `instances/norn`, filtered to the game's threads, and removes it when the game ends.
+
+- 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times.
+- Stutter: a frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are
+  pauses (loading), not frames.
+- The kernel does not see a "present". Frames are told apart by a marker Mesa leaves only without explicit sync, or else
+  guessed from bursts of GPU work. A guess is shown only when it agrees within 3% with Wine's own frame counter
+  (see `src/norn_framelog.py` for how to provide it); otherwise the session says "not measured". The lows of a guessed
+  session have not been verified against an in-game measurement.
+- While measuring, the ioctl event makes every system call on the machine take the kernel's slightly slower traced
+  path. The helper itself needs about 1-2% of one core.
+- Developers: `sudo tools/frame-capture.sh` records a running game for 60 s; `python3 tools/frame-analyze.py FILE`
+  judges the recording, optionally against a MangoHud log.
+
 ## Switches in the window
 
 The "Game mode" group at the top of the Games tab has one checkbox each for the core split, the cache split and

@@ -86,7 +86,8 @@ class Base(unittest.TestCase):
         t = self.tmp.name
         e = dict(os.environ, CG=self.cg, MEMINFO=t + "/meminfo", STATE_DIR=t + "/state", PROC=t + "/proc",
                  RUN_USER=t + "/run", CONF=self.conf, CONF_OWNER=str(os.getuid()), SYS=t + "/sys",
-                 RESCTRL=t + "/resctrl", RESCTRL_FAKE="1", TICK="0.1", SYSTEMCTL="true", SWITCH_DIR=self.swdir)
+                 RESCTRL=t + "/resctrl", RESCTRL_FAKE="1", TICK="0.1", SYSTEMCTL="true", SWITCH_DIR=self.swdir,
+                 TRACEFS=t + "/tracing", TRACEFS_FAKE="1", FRAME_DIR=t + "/frames")
         for k in ("GAMER_UID", "ONCE"):
             e.pop(k, None)
         e.update(kw)

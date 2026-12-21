@@ -12,6 +12,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import norn_cache
 import norn_common as gp
+import norn_framelog
 
 INTERVAL = 3
 BACKOFF = 60
@@ -45,6 +46,7 @@ class Watcher:
         self.signal = signal_file if signal_file is not None else gp.signal_path()
         self.signalled = False
         self.cache = norn_cache.CacheManager(dry, self.adopt)
+        self.frames = norn_framelog.Monitor(dry)
 
     def adopt(self, pid):
         """Move a cache child process into gaming.slice so the pages it reads are charged there. The D-Bus call can take
@@ -271,6 +273,10 @@ class Watcher:
             self.cache.update(procs, games)         # only decides and signals; the work is in child processes
         except Exception as e:
             log("cache manager error: %r" % (e,))
+        try:
+            self.frames.tick()                      # reads two small files; nothing when frame times are off
+        except Exception as e:
+            log("frame times error: %r" % (e,))
         live = {key(p) for p in procs}
         for d in (self.game_known, self.comp_known, self.retry):
             for k in [k for k in d if k not in live]:

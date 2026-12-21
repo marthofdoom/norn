@@ -153,6 +153,7 @@ root_install() {
         "python3 -c 'import gi'|python3-gi|python-gobject|python-gobject" \
         "command -v pkcheck|polkitd|polkit|polkit" \
         || warn "continuing; install the packages above"
+    put_file root/norn_frames.py "$RP/usr/local/libexec/norn_frames.py" 644      # optional: frame times
     put_file root/norn "$sbin/$APP_ID" 755 && helper_ok=1
     put_file "root/$APP_ID@.service" "$etc/systemd/system/$APP_ID@.service" 644 && unit_ok=1
     while read -r src dest mode; do
@@ -222,6 +223,7 @@ root_uninstall() {
     done
     while read -r src dest mode; do remove_file "$dest"; done < <(control_files)
     remove_file "$sbin/$APP_ID"
+    quiet_remove "$RP/usr/local/libexec/norn_frames.py"
     remove_file "$etc/systemd/system/$APP_ID@.service"
     remove_file "$etc/sysctl.d/90-$APP_ID.conf"
     remove_file "$etc/gamemode.ini"
