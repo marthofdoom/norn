@@ -11,6 +11,7 @@ import stat
 import subprocess
 
 import norn_common as gp
+import norn_verify
 
 OK, ATTENTION, INFO, NA = "OK", "Attention", "Info", "Not available"
 INTENTIONAL = "OK (intentional)"
@@ -88,6 +89,8 @@ class Health:
         self.usercg = usercg if usercg is not None else gp.USERCG
         self.signal = gp.signal_path()
         self.conf_owner = 0     # the helper refuses a file not owned by this uid
+        self.gm_query = norn_verify.gamemode_query
+        self.names = gp.GameNames()
 
     @staticmethod
     def _grp(name):
@@ -193,16 +196,74 @@ class Health:
         return row("gamemode", item, ATTENTION, "gamemoded is installed but you are not in the gamemode group.",
                    "Add yourself to the gamemode group and log in again (some games then get no CPU boost).")
 
+    def ntsync_module(self):
+        """"builtin", "module" (the running kernel ships it) or None."""
+        release = self.rd("/proc/sys/kernel/osrelease")
+        if not release:
+            return None
+        for name, kind in (("modules.builtin", "builtin"), ("modules.dep", "module")):
+            if re.search(r"(^|/)ntsync\.ko", self.rd("/lib/modules/%s/%s" % (release, name)) or "", re.M):
+                return kind
+        return None
+
     def ntsync(self):
         item = "NT synchronisation (/dev/ntsync)"
         dev = self.p("/dev/ntsync")
         if not os.path.exists(dev):
+            if self.ntsync_module() == "module":
+                return row("ntsync", item, ATTENTION, "/dev/ntsync does not exist. Your kernel has the ntsync module, "
+                           "but it is not loaded.", "Run: sudo modprobe ntsync   and to load it at every boot: "
+                           "echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf")
             return row("ntsync", item, ATTENTION, "/dev/ntsync does not exist.",
                        "Needs kernel 6.14 or newer with the ntsync module loaded; recent Proton uses it.")
         if not os.access(dev, os.R_OK | os.W_OK):
             return row("ntsync", item, ATTENTION, "/dev/ntsync exists but your user cannot open it.",
                        "Check the device permissions (udev rule).")
         return row("ntsync", item, OK, "/dev/ntsync is present.")
+
+    def ntsync_boot(self):
+        item = "NTsync loaded at boot"
+        kind = self.ntsync_module()
+        if kind == "builtin":
+            return row("ntsync_boot", item, OK, "NTsync is built into the kernel.")
+        for d in ("/etc/modules-load.d", "/run/modules-load.d", "/usr/local/lib/modules-load.d",
+                  "/usr/lib/modules-load.d"):
+            for f in sorted(glob.glob(self.p(d) + "/*.conf")):
+                if "ntsync" in [l.strip() for l in (gp.text(f) or "").splitlines()]:
+                    return row("ntsync_boot", item, OK, "Listed in %s/%s." % (d, os.path.basename(f)))
+        if kind is None:
+            return row("ntsync_boot", item, NA, "This kernel ships no ntsync module that could be found.")
+        return row("ntsync_boot", item, ATTENTION, "No modules-load.d file names ntsync; something else may load it, "
+                   "or it may be missing after a restart.",
+                   "Run: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf")
+
+    def bore(self):
+        item = "BORE scheduler"
+        v = self.rd("/proc/sys/kernel/sched_bore")
+        if v is None:
+            return row("bore", item, INFO, "This kernel has no kernel.sched_bore setting (BORE is not built in).")
+        if v == "0":
+            return row("bore", item, ATTENTION, "BORE is built into the kernel but turned off (kernel.sched_bore=0).",
+                       "Run: sudo sysctl kernel.sched_bore=1   and to keep it, put kernel.sched_bore=1 in a file under "
+                       "/etc/sysctl.d.")
+        return row("bore", item, OK, "BORE is on (kernel.sched_bore=%s)." % v)
+
+    def running_games(self):
+        """One row per running game: what is actually in effect for it."""
+        proc = self.p("/proc")
+        procs = gp.scan(proc=proc)
+        reapers = [pid for pid, p in procs.items() if gp.is_reaper(p)]
+        query = self.gm_query() if reapers else None
+        out = []
+        for pid in sorted(reapers):
+            r = norn_verify.game_report(procs, pid, query, proc, self.root)
+            found = "NTsync: %s (%s). GameMode: %s (%s). Proton: %s. CPUs: %s." % (
+                r["sync"] + r["gamemode"] + (r["proton"], r["cpus"]))
+            states = (r["sync"][0], r["gamemode"][0])
+            status = ATTENTION if norn_verify.OFF in states else NA if norn_verify.UNKNOWN in states else OK
+            out.append(row("game-%s" % r["appid"], "Running: %s" % self.names.name(r["appid"]), status, found))
+        getattr(query, "close", lambda: None)()
+        return out
 
     def map_count(self):
         item = "vm.max_map_count"
@@ -289,12 +350,16 @@ class Health:
 
     def collect(self):
         rows = []
-        for fn in (self.rebar, self.vrr, self.services, self.gamemode, self.ntsync, self.map_count, self.swap,
-                   self.l3, self.conf, self.game_now):
+        for fn in (self.rebar, self.vrr, self.services, self.gamemode, self.ntsync, self.ntsync_boot,
+                   self.bore, self.map_count, self.swap, self.l3, self.conf, self.game_now):
             try:
                 rows.append(fn())
             except Exception as e:      # one failing check must not hide the others
                 rows.append(row(fn.__name__, fn.__name__, NA, "Check failed: %r" % (e,)))
+        try:
+            rows += self.running_games()
+        except Exception as e:
+            rows.append(row("running", "Running games", NA, "Check failed: %r" % (e,)))
         try:
             rows += self.cpu_info()
         except Exception as e:

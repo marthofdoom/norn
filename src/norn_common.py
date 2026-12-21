@@ -77,12 +77,12 @@ class Proc:
     __slots__ = ("pid", "ppid", "start", "comm", "argv", "exe", "nice", "rss")
 
 
-def scan(uid=UID):
+def scan(uid=UID, proc="/proc"):
     """Cheap scan of this user's processes: {pid: Proc}. Processes that vanish mid-read are skipped."""
     out = {}
     page = os.sysconf("SC_PAGE_SIZE")
     try:
-        entries = list(os.scandir("/proc"))
+        entries = list(os.scandir(proc))
     except OSError:
         return out
     for e in entries:
@@ -91,7 +91,7 @@ def scan(uid=UID):
         try:
             if e.stat().st_uid != uid:
                 continue
-            with open("/proc/%s/stat" % e.name, "rb") as f:
+            with open("%s/%s/stat" % (proc, e.name), "rb") as f:
                 raw = f.read().decode("utf-8", "replace")
             lp, rp = raw.find("("), raw.rfind(")")
             rest = raw[rp + 2:].split()
@@ -102,10 +102,10 @@ def scan(uid=UID):
             p.nice = int(rest[16])
             p.start = int(rest[19])
             p.rss = int(rest[21]) * page
-            with open("/proc/%s/cmdline" % e.name, "rb") as f:
+            with open("%s/%s/cmdline" % (proc, e.name), "rb") as f:
                 p.argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
             try:
-                p.exe = os.readlink("/proc/%s/exe" % e.name)
+                p.exe = os.readlink("%s/%s/exe" % (proc, e.name))
                 if p.exe.endswith(" (deleted)"):
                     p.exe = p.exe[:-10]
             except OSError:

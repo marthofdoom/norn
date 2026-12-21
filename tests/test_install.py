@@ -408,6 +408,18 @@ class UserInstall(Base):
         left = [os.path.join(d, f) for d, _, fs in os.walk(self.home) for f in fs]
         self.assertEqual(left, [])
 
+    def test_uninstall_keeps_a_passthrough_while_steam_names_norn_run(self):
+        self.assertEqual(self.sh("--user").returncode, 0)
+        cfg = self.home + "/.local/share/Steam/userdata/1/config/localconfig.vdf"
+        os.makedirs(os.path.dirname(cfg))
+        with open(cfg, "w") as f:
+            f.write('"LaunchOptions" "/x/norn-run %command%"\n')
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        stub = self.home + "/.local/bin/norn-run"
+        with open(stub) as f:
+            self.assertEqual(f.read(), '#!/bin/sh\n# norn-managed-file\nexec "$@"\n')
+        self.assertEqual(subprocess.run([stub, "echo", "a b"], capture_output=True, text=True).stdout, "a b\n")
+
     def test_icons_desktop_file_rename_and_upgrade(self):
         d = self.home + "/.local/share"
         old = d + "/applications/norn-gui.desktop"

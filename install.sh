@@ -250,6 +250,14 @@ user_install() {
         else fail "mktemp"; fi
     done
     if tmp=$(mktemp); then
+        printf '#!/bin/sh\n# %s\nexec python3 "%s/norn_steamopts.py" "$@"\n' "$MARK" "$lib" > "$tmp"
+        put_file "$tmp" "$bin/norn-options" 755
+        # norn-run starts games: it must run the command even when Python or our files are missing or broken
+        { printf '#!/bin/sh\n# %s\np=/usr/bin/python3 l="%s/norn_launch.py"\n' "$MARK" "$lib"
+          printf '"$p" -I -B "$l" --check >/dev/null 2>&1 && exec "$p" -I -B "$l" "$@"\nexec "$@"\n'; } > "$tmp"
+        put_file "$tmp" "$bin/norn-run" 755; rm -f "$tmp"
+    else fail "mktemp"; fi
+    if tmp=$(mktemp); then
         sed "s|@BINDIR@|$bin|" "user/$APP_REV.desktop" > "$tmp"
         put_file "$tmp" "$apps/$APP_REV.desktop" 644; rm -f "$tmp"
     else fail "mktemp"; fi
@@ -280,7 +288,17 @@ user_uninstall() {
     quiet_remove "$apps/norn-gui.desktop"
     for f in $ICONS; do remove_file "$icons/$f.svg"; done
     quiet_remove "${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/$APP_REV.desktop"     # "Start in the tray at login"
-    remove_file "$bin/norn-watch"; remove_file "$bin/norn-gui"
+    remove_file "$bin/norn-watch"; remove_file "$bin/norn-gui"; remove_file "$bin/norn-options"
+    # Launch options that name norn-run would stop their games from starting if it vanished
+    if grep -qs norn-run "${HOME:?}/.local/share/$APP_ID/launch-originals.json" \
+        "${HOME:?}"/.local/share/Steam/userdata/*/config/localconfig.vdf "$data"/Steam/userdata/*/config/shortcuts.vdf \
+        "${HOME:?}"/.steam/steam/userdata/*/config/shortcuts.vdf && tmp=$(mktemp); then
+        printf '#!/bin/sh\n# %s\nexec "$@"\n' "$MARK" > "$tmp"
+        put_file "$tmp" "$bin/norn-run" 755; rm -f "$tmp"
+        note "kept $bin/norn-run as a pass-through: some Steam launch options still name it"
+    else
+        remove_file "$bin/norn-run"
+    fi
     for f in src/*.py; do remove_file "$lib/$(basename "$f")"; done
     rmdir "${lib:?}" 2>/dev/null
     run "daemon-reload" systemctl --user daemon-reload

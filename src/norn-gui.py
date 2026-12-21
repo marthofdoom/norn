@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
 import norn_cache  # noqa: E402
 import norn_common as gp  # noqa: E402
 import norn_health  # noqa: E402
+import norn_launch_page  # noqa: E402
 import norn_switches  # noqa: E402
 import norn_ui  # noqa: E402
 
@@ -331,7 +332,10 @@ class Win(QMainWindow):
         tabs.addTab(self.build_health(), "Health")
         self.tabs = tabs
         tabs.addTab(self.build_cache(), "Cache")
+        self.launch_page = norn_launch_page.LaunchPage()
+        tabs.addTab(self.launch_page, "Launch")
         tabs.currentChanged.connect(lambda *_: self.cache_tab_changed())
+        tabs.currentChanged.connect(lambda *_: self.launch_tab_changed())
         box = QVBoxLayout(central)
         box.addWidget(self.build_game_mode())
         self.status = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -446,6 +450,11 @@ class Win(QMainWindow):
         lay.addWidget(self.l3_label)
         self.render_l3()
         return w
+
+    def launch_tab_changed(self):
+        """Steam's files are read only when the Launch page is opened."""
+        if self.tabs.currentWidget() is self.launch_page:
+            self.launch_page.reload()
 
     def cache_showing(self):
         return self.isVisible() and self.tabs.currentWidget() is self.tabs.widget(2)

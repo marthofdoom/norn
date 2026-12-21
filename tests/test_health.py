@@ -160,7 +160,7 @@ class Rows(HealthBase):
     def test_a_failing_check_does_not_hide_the_others(self):
         self.h.rebar = lambda: 1 / 0
         rows = self.h.collect()
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 16)
         self.assertEqual(rows[0]["status"], nh.NA)
 
     def test_rows_are_plain_json(self):

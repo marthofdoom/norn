@@ -46,6 +46,16 @@ In Norse myth the Norns decide what each being is given. This one decides which 
   governor and disk schedulers as information only. An Attention row can be ticked "Intentional" (saved in
   `~/.config/norn/health.json`) and then shows as "OK (intentional)". Norn never changes these settings.
 
+## Launch options
+
+The **Launch** page (or `norn-options list`) shows each game's Steam launch options and the line that adds `norn-run`
+to them. Nothing is written until you click Apply, only while Steam is closed, with a backup and a Restore button.
+Non-Steam shortcuts and Flatpak Steam are shown but not written.
+
+`norn-run %command%` applies a game's core layout (all threads by default) and, if switched on, records its frame
+rate. It starts the game unchanged if anything goes wrong. The Health page reports BORE, NTsync and, for running
+games, what is actually in effect. Rules and sources: [docs/LAUNCH-RULES.md](docs/LAUNCH-RULES.md).
+
 ## Requirements
 
 Linux with systemd and cgroup v2, Steam, GameMode (`gamemoded`), Python 3, `python3-dbus`, `python3-gi`,
@@ -237,6 +247,9 @@ Only files the installer wrote are removed (including a marked `/etc/norn.conf`,
 `/var/lib/norn/<uid>.switches` files that match the strict format; D-Bus is reloaded, not restarted). Your companion list (`~/.config/norn/companions.json`)
 is kept, and so is everything else in `~/.config/norn` (the health marks, the launcher list, the window and cache settings). What the cache learned
 (`~/.local/state/norn/cache`) is kept too; delete that folder by hand to remove it. The reclaim and swap settings return to normal at the next boot.
+
+If any Steam launch options still name `norn-run`, the user uninstall leaves a pass-through script in its place so
+those games still start. Use **Restore all** on the Launch page first to remove it completely.
 
 ## Limits
 
