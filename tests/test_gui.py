@@ -1,13 +1,16 @@
 """Window behaviour that needs PyQt6 (skipped without it). Run with QT_QPA_PLATFORM=offscreen."""
 import importlib.util
+import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import _path
 import norn_common as gp
+import norn_switches as sw
 
 try:
     from PyQt6.QtCore import QEventLoop, QTimer
@@ -36,12 +39,75 @@ class Fake:
                 "svc_user": None, "slice_ram": None, "slice_vram": None, "protect": None, "running": set(), "rows": []}
 
 
+class FakeGames:
+    """Fake collector with the light call the tray tooltip uses."""
+    names = ()
+
+    def collect(self):
+        return Fake().collect()
+
+    def active_games(self):
+        return list(self.names)
+
+
 class FakeHealth:
     def collect(self):
         return [{"id": "ntsync", "item": "NT synchronisation", "status": "Attention", "found": "missing",
                  "todo": "load it", "marked": False},
                 {"id": "gov", "item": "CPU governor", "status": "Info", "found": "performance", "todo": "",
                  "marked": False}]
+
+
+def feature(**kw):
+    f = {"configured": False, "supported": True, "applied": False, "reason": "", "switch": None, "stored": None,
+         "pending": False}
+    f.update(kw)
+    return f
+
+
+def gm_status(helper="ok", **feats):
+    return {"uid": 1000, "helper": helper, "conf": "ok", "game_active": False, "switches_error": "",
+            "features": {k: feats.get(k, feature()) for k in sw.FEATURES}}
+
+
+class FakeControl:
+    """Stands in for the root service: status() and set() are called from the window's worker threads."""
+
+    def __init__(self, status=None, error=None, hold=None, fail=None):
+        self.st, self.error, self.hold, self.fail = status or gm_status(), error, hold, fail
+        self.polls, self.sets, self.lock = 0, [], threading.Lock()
+
+    gate = None                                  # armed: the next status() read blocks, with the state it saw first
+
+    def status(self):
+        with self.lock:
+            self.polls += 1
+        if self.error:
+            raise self.error
+        gate, self.gate = self.gate, None
+        if gate:
+            snap = json.loads(json.dumps(self.st))
+            gate.wait(10)
+            return snap
+        return self.st
+
+    def set(self, name, on):
+        self.sets.append((name, on))
+        if self.hold:
+            self.hold.wait(10)
+        if self.fail:
+            raise self.fail
+        f = self.st["features"][name]
+        f.update(configured=on, stored="on" if on else "off", switch="on" if on else "off")
+
+
+def wait_until(fn, ms=3000):
+    end = time.monotonic() + ms / 1000
+    while time.monotonic() < end:
+        if fn():
+            return True
+        pump(20)
+    return fn()
 
 
 def fake_scan(*specs):
@@ -53,8 +119,7 @@ def fake_scan(*specs):
     return out
 
 
-@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
-class Gui(unittest.TestCase):
+class Fixture:
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -62,6 +127,7 @@ class Gui(unittest.TestCase):
         cls.gui = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.gui)
         cls.gui.norn_health.Health = FakeHealth          # never read the real host from a test
+        cls.gui.norn_switches.Client = lambda: FakeControl(error=sw.ControlError("missing", sw.NOT_INSTALLED))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -73,6 +139,9 @@ class Gui(unittest.TestCase):
         del os.environ["NORN_HEALTH"]
         self.tmp.cleanup()
 
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
+class Gui(Fixture, unittest.TestCase):
     def test_stale_result_is_dropped(self):
         w = self.gui.Win(Fake())
         stale = Fake().collect()                     # empty list, "collected" before the save
@@ -203,6 +272,136 @@ class Gui(unittest.TestCase):
         w.show_running(set(), {})
         self.assertEqual(w.list.topLevelItem(0).text(2), "not running")
         w.close()
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
+class GameModeGroup(Fixture, unittest.TestCase):
+    """The three switches at the top of the Games tab."""
+
+    def win(self, control):
+        w = self.gui.Win(Fake(), None, control)
+        w.show()
+        return w
+
+    def boxes(self, w):
+        return [(w.gm_boxes[f].isChecked(), w.gm_boxes[f].isEnabled(), w.gm_labels[f].text()) for f in sw.FEATURES]
+
+    def test_group_is_the_first_thing_on_the_games_tab_and_names_the_conf_file(self):
+        w = self.win(FakeControl())
+        box = w.centralWidget().widget(0).layout()
+        grp = box.itemAt(0).widget()
+        self.assertEqual(grp.title(), "Game mode")
+        self.assertEqual(len(grp.findChildren(self.gui.QCheckBox)), 3)
+        self.assertIn("/etc/norn.conf", " ".join(l.text() for l in grp.findChildren(self.gui.QLabel)))
+        w.close()
+
+    def test_states_and_texts(self):
+        st = gm_status(core_split=feature(configured=True, applied=True, stored="on", switch="on"),
+                       cache_split=feature(configured=True, reason="no game running", stored="on", switch="on"),
+                       pause=feature(supported=False, reason="no jobs listed in /etc/norn.conf"))
+        w = self.win(FakeControl(st))
+        self.assertTrue(wait_until(lambda: w.gm_labels["core_split"].text() == "active now"))
+        self.assertEqual(self.boxes(w), [(True, True, "active now"),
+                                         (True, True, "on, applies when a game starts"),
+                                         (False, False, "no jobs listed in /etc/norn.conf")])
+        w.close()
+
+    def test_off_but_available_and_other_reasons(self):
+        st = gm_status(cache_split=feature(supported=False, reason="this CPU has no cache allocation"),
+                       pause=feature(configured=True, reason="needs the core split"))
+        w = self.win(FakeControl(st))
+        self.assertTrue(wait_until(lambda: w.gm_labels["core_split"].text() == "off"))
+        self.assertEqual(self.boxes(w), [(False, True, "off"), (False, False, "this CPU has no cache allocation"),
+                                         (True, True, "on, but needs the core split")])
+        w.close()
+
+    def test_service_missing_refused_and_helper_down_disable_everything_with_the_reason(self):
+        for err, text in ((sw.ControlError("missing", sw.NOT_INSTALLED), "root part not installed"),
+                          (sw.ControlError("refused", "Norn's root service is not enabled for your user"),
+                           "Norn's root service is not enabled for your user")):
+            w = self.win(FakeControl(error=err))
+            self.assertTrue(wait_until(lambda: w.gm_labels["pause"].text() == text))
+            self.assertEqual(self.boxes(w), [(False, False, text)] * 3)
+            w.close()
+        down = gm_status(helper="not running", **{f: feature(supported=False, reason="the root service is not running")
+                                                  for f in sw.FEATURES})
+        w = self.win(FakeControl(down))
+        self.assertTrue(wait_until(lambda: w.gm_labels["pause"].text() == "the root service is not running"))
+        self.assertFalse(any(b[1] for b in self.boxes(w)))
+        w.close()
+
+    def test_a_change_is_never_optimistic_disables_only_its_box_and_status_keeps_flowing(self):
+        hold = threading.Event()
+        ctl = FakeControl(gm_status(pause=feature(configured=False)), hold=hold)
+        w = self.win(ctl)
+        self.assertTrue(wait_until(lambda: w.gm_boxes["pause"].isEnabled()))
+        w.gm_boxes["pause"].click()                                   # the user ticks it
+        self.assertFalse(w.gm_boxes["pause"].isChecked())             # still the real value
+        self.assertFalse(w.gm_boxes["pause"].isEnabled())             # this one waits
+        self.assertTrue(w.gm_boxes["core_split"].isEnabled())         # the others do not
+        self.assertTrue(wait_until(lambda: ctl.sets == [("pause", True)]))
+        polls = ctl.polls
+        self.assertTrue(wait_until(lambda: ctl.polls > polls + 1, 6000))     # the status is read while it waits
+        self.assertFalse(w.gm_boxes["pause"].isChecked())
+        self.assertFalse(w.gm_boxes["pause"].isEnabled())
+        hold.set()
+        self.assertTrue(wait_until(lambda: w.gm_boxes["pause"].isChecked() and w.gm_boxes["pause"].isEnabled()))
+        self.assertEqual(w.gm_msg.text(), "")
+        w.close()
+
+    def test_denial_and_errors_roll_back_and_show_one_line(self):
+        for err, text in ((sw.ControlError("denied", "Not authorised"), "Not authorised"),
+                          (RuntimeError("boom"), "Failed: RuntimeError('boom')")):
+            ctl = FakeControl(gm_status(), fail=err)
+            w = self.win(ctl)
+            self.assertTrue(wait_until(lambda: w.gm_boxes["core_split"].isEnabled()))
+            w.gm_boxes["core_split"].click()
+            self.assertTrue(wait_until(lambda: w.gm_msg.text() != ""))
+            self.assertEqual(w.gm_msg.text(), text)
+            self.assertNotIn("\n", w.gm_msg.text())
+            self.assertTrue(wait_until(lambda: w.gm_boxes["core_split"].isEnabled()))
+            self.assertFalse(w.gm_boxes["core_split"].isChecked())     # back to the real value
+            w.close()
+
+    def test_a_pending_helper_shows_the_stored_value(self):
+        st = gm_status(core_split=feature(configured=False, stored="on", pending=True, switch=None))
+        w = self.win(FakeControl(st))
+        self.assertTrue(wait_until(lambda: w.gm_labels["core_split"].text().startswith("changing")))
+        self.assertTrue(w.gm_boxes["core_split"].isChecked())
+        w.close()
+
+    def test_a_change_stays_pending_until_a_status_read_that_started_after_it(self):
+        gate = threading.Event()
+        ctl = FakeControl(gm_status(pause=feature(configured=False)))
+        w = self.win(ctl)
+        self.assertTrue(wait_until(lambda: w.gm_boxes["pause"].isEnabled() and not w.control_busy))
+        ctl.gate = gate
+        w.refresh_control()                                        # a read is in flight, holding the old state
+        self.assertTrue(wait_until(lambda: ctl.gate is None))
+        w.gm_boxes["pause"].click()
+        self.assertTrue(wait_until(lambda: ctl.sets == [("pause", True)]))
+        self.assertTrue(wait_until(lambda: "pause" in w.gm_settle))
+        pump(300)
+        self.assertFalse(w.gm_boxes["pause"].isEnabled())          # the set is done, but the old read must not count
+        self.assertFalse(w.gm_boxes["pause"].isChecked())
+        self.assertIn("pause", w.gm_pending)
+        gate.set()                                                 # the old read arrives, then a fresh one is made
+        self.assertTrue(wait_until(lambda: w.gm_boxes["pause"].isEnabled()))
+        self.assertTrue(w.gm_boxes["pause"].isChecked())
+        self.assertEqual(w.gm_pending, set())
+        w.close()
+
+    def test_off_but_still_being_undone(self):
+        st = gm_status(core_split=feature(configured=False, applied=True, stored="off", switch="off"))
+        w = self.win(FakeControl(st))
+        self.assertTrue(wait_until(lambda: w.gm_labels["core_split"].text() == "off, still being undone"))
+        self.assertEqual(self.boxes(w)[0], (False, True, "off, still being undone"))
+        w.close()
+
+    def test_view_function_cases(self):
+        v = sw.view
+        self.assertEqual(v("pause", None, sw.ControlError("missing", sw.NOT_INSTALLED))["text"], "root part not installed")
+        self.assertEqual(v("pause", None)["enabled"], False)
 
 
 if __name__ == "__main__":

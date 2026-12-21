@@ -1,0 +1,26 @@
+# norn-managed-file
+[Unit]
+Description=Norn game mode switches (D-Bus service, starts on demand)
+
+[Service]
+Type=dbus
+BusName=io.github.marthofdoom.norn.Control
+ExecStart=/usr/local/libexec/norn-control
+StateDirectory=norn
+StateDirectoryMode=0755
+ReadWritePaths=/var/lib/norn
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0022

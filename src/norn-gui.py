@@ -5,15 +5,24 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
-from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,  # noqa: E402
-                             QLineEdit, QMainWindow, QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
-                             QWidget)
+from PyQt6.QtCore import QEvent, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
+from PyQt6.QtGui import QAction, QIcon  # noqa: E402
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QMenu, QSystemTrayIcon, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,  # noqa: E402
+                             QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QTabWidget, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout, QWidget)
 import norn_common as gp  # noqa: E402
 import norn_health  # noqa: E402
+import norn_switches  # noqa: E402
+import norn_ui  # noqa: E402
 
 REFRESH_MS = 2000
+TRAY_REFRESH_MS = 15000     # while hidden in the tray: only the game names for the tooltip
+TRAY_CHECK_MS = 5000
+AUTOSTART_TEXT = "Start in the tray at login"
+TRAY_HINT = "Norn is still running in the tray. Use Quit in the tray menu to close it."
 ACTIVE_COLUMNS = ("Name", "PID", "Source", "GameMode", "Nice", "CPU weight", "OOM adj", "RAM")
+GAME_MODE_NOTE = "Which jobs, how many cores and how much cache are set in /etc/norn.conf."
 HEALTH_NOTE = "Read-only: nothing here changes a setting."
 HEALTH_COLUMNS = ("Item", "Status", "Found", "What to do", "Intentional")
 NOTE = ("Disabled or removed apps are unregistered from GameMode but stay in gaming.slice until they restart. "
@@ -24,11 +33,22 @@ class Worker(QObject):
     """Lives in its own thread; collects on request and hands the result back by signal."""
     request = pyqtSignal(int)
     ready = pyqtSignal(int, object)
+    light = pyqtSignal()                        # just the names of the running games (tray tooltip)
+    light_ready = pyqtSignal(object)
 
     def __init__(self, collector):
         super().__init__()
         self.collector = collector
         self.request.connect(self.run)
+        self.light.connect(self.run_light)
+
+    @pyqtSlot()
+    def run_light(self):
+        try:
+            names = list(self.collector.active_games())
+        except Exception:
+            names = None
+        self.light_ready.emit(names)
 
     @pyqtSlot(int)
     def run(self, generation):
@@ -56,6 +76,48 @@ class HealthWorker(QObject):
         except Exception as e:
             rows = [norn_health.row("error", "Health check", norn_health.NA, "Check failed: %r" % (e,))]
         self.ready.emit(rows)
+
+
+class ControlWorker(QObject):
+    """Reads the game mode status from the root service, in its own thread."""
+    request = pyqtSignal()
+    ready = pyqtSignal(object, object)          # status or None, ControlError or None
+
+    def __init__(self, control):
+        super().__init__()
+        self.control = control
+        self.request.connect(self.run)
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            self.ready.emit(self.control.status(), None)
+        except norn_switches.ControlError as e:
+            self.ready.emit(None, e)
+        except Exception as e:
+            self.ready.emit(None, norn_switches.ControlError("failed", repr(e)[:120]))
+
+
+class SetWorker(QObject):
+    """Sends one switch change to the root service, in its own thread (a password prompt may be open for a while,
+    and the status keeps coming meanwhile through ControlWorker)."""
+    request = pyqtSignal(str, bool)
+    done = pyqtSignal(str, str)                 # feature, "" when it worked, else one line of text
+
+    def __init__(self, control):
+        super().__init__()
+        self.control = control
+        self.request.connect(self.run)
+
+    @pyqtSlot(str, bool)
+    def run(self, feature, on):
+        try:
+            self.control.set(feature, on)
+            self.done.emit(feature, "")
+        except norn_switches.ControlError as e:
+            self.done.emit(feature, e.text)
+        except Exception as e:
+            self.done.emit(feature, "Failed: %s" % repr(e)[:100])
 
 
 class PickerDialog(QDialog):
@@ -112,9 +174,66 @@ class PickerDialog(QDialog):
         return (it.text(0), it.text(1)) if it and not it.isHidden() else None
 
 
-class Win(QMainWindow):
-    def __init__(self, collector=None, health=None):
+def tray_available():
+    return QSystemTrayIcon.isSystemTrayAvailable()
+
+
+def load_icon(name):
+    """The theme's icon, else the file next to the program or in a checkout."""
+    ic = QIcon.fromTheme(name)
+    if ic.isNull():
+        for p in norn_ui.icon_files(name, __file__):
+            if os.path.isfile(p):
+                ic = QIcon(p)
+                break
+    return ic
+
+
+class SingleInstance(QObject):
+    """One window per user: a second start asks the first to show itself. The socket lives in a 0700 directory of
+    the runtime directory and is user-only; a stale socket (nobody answers) is replaced."""
+    raised = pyqtSignal()
+
+    def __init__(self, path=None):
         super().__init__()
+        self.path = path or norn_ui.socket_path()
+        self.server = None
+
+    def other_running(self, raise_it=True):
+        sock = QLocalSocket()
+        sock.connectToServer(self.path)
+        if not sock.waitForConnected(500):
+            return False
+        sock.write(b"raise\n" if raise_it else b"hello\n")
+        sock.waitForBytesWritten(500)
+        sock.disconnectFromServer()
+        return True
+
+    def listen(self):
+        QLocalServer.removeServer(self.path)              # nobody answered: a leftover socket
+        self.server = QLocalServer(self)
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.server.newConnection.connect(self.on_connection)
+        return self.server.listen(self.path)
+
+    def on_connection(self):
+        sock = self.server.nextPendingConnection()
+        if sock is None:
+            return
+        sock.waitForReadyRead(200)
+        if bytes(sock.readAll()).startswith(b"raise"):
+            self.raised.emit()
+        sock.disconnectFromServer()
+        sock.deleteLater()
+
+
+class Win(QMainWindow):
+    def __init__(self, collector=None, health=None, control=None, tray=None):
+        super().__init__()
+        self.tray_probe = tray_available
+        self.tray = None
+        self.quitting = False
+        self.ui = norn_ui.load_ui()
         self.setWindowTitle(gp.APP_NAME)
         self.resize(980, 700)
         self.comps, self.cstat = gp.load()
@@ -129,7 +248,9 @@ class Win(QMainWindow):
         self.worker = Worker(collector or gp.Collector())
         self.worker.moveToThread(self.thread)
         self.worker.ready.connect(self.apply)
+        self.worker.light_ready.connect(self.apply_light)
         self.thread.start()
+        self.light_busy = False
         self.hthread = QThread(self)
         self.hworker = HealthWorker(health or norn_health.Health())
         self.hworker.moveToThread(self.hthread)
@@ -138,6 +259,23 @@ class Win(QMainWindow):
         self.health_started = False
         self.health_busy = False
         self.health_rows = []
+        control = control or norn_switches.Client()
+        self.cthread = QThread(self)
+        self.cworker = ControlWorker(control)
+        self.cworker.moveToThread(self.cthread)
+        self.cworker.ready.connect(self.apply_control)
+        self.cthread.start()
+        self.sthread = QThread(self)
+        self.sworker = SetWorker(control)
+        self.sworker.moveToThread(self.sthread)
+        self.sworker.done.connect(self.set_done)
+        self.sthread.start()
+        self.control_busy = self.control_again = False
+        self.control_epoch = self.change_epoch = 0
+        self.gm_settle = {}                      # feature -> change epoch whose status read it still waits for
+        self.gm_status, self.gm_error = None, None
+        self.gm_pending = set()                  # features with a change waiting for the root service
+        self.gm_view = {f: norn_switches.view(f, None) for f in norn_switches.FEATURES}
 
         tabs = QTabWidget()
         self.setCentralWidget(tabs)
@@ -145,6 +283,7 @@ class Win(QMainWindow):
         tabs.addTab(central, "Games")
         tabs.addTab(self.build_health(), "Health")
         box = QVBoxLayout(central)
+        box.addWidget(self.build_game_mode())
         self.status = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(self.status)
 
@@ -180,8 +319,218 @@ class Win(QMainWindow):
         box.addLayout(bar)
         self.note = QLabel(wordWrap=True)
         box.addWidget(self.note)
+        self.autostart_cb = QCheckBox(AUTOSTART_TEXT)
+        self.autostart_cb.clicked.connect(self.on_autostart)
+        box.addWidget(self.autostart_cb)
         self.set_note()
         self.rebuild_comps()
+        self.render_autostart()
+
+        self.setWindowIcon(load_icon(norn_ui.DESKTOP_ID))
+        self.tip_names = None
+        self.tip_timer = QTimer(self)
+        self.tip_timer.setInterval(TRAY_REFRESH_MS)
+        self.tip_timer.timeout.connect(self.refresh_light)
+        self.tray_timer = QTimer(self)
+        self.tray_timer.setInterval(TRAY_CHECK_MS)
+        self.tray_timer.timeout.connect(self.check_tray)
+        if self.tray_probe() if tray is None else tray:
+            self.build_tray()
+        QApplication.setQuitOnLastWindowClosed(self.tray is None)
+
+    def build_game_mode(self):
+        grp = QGroupBox("Game mode")
+        lay = QVBoxLayout(grp)
+        grid = QGridLayout()
+        self.gm_boxes, self.gm_labels = {}, {}
+        for row, f in enumerate(norn_switches.FEATURES):
+            cb = QCheckBox(norn_switches.TITLES[f])
+            cb.clicked.connect(lambda checked, feature=f: self.on_gm_clicked(feature, checked))
+            lbl = QLabel(wordWrap=True)
+            self.gm_boxes[f], self.gm_labels[f] = cb, lbl
+            grid.addWidget(cb, row, 0)
+            grid.addWidget(lbl, row, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        self.gm_msg = QLabel(wordWrap=True)
+        lay.addWidget(self.gm_msg)
+        lay.addWidget(QLabel(GAME_MODE_NOTE, wordWrap=True))
+        self.render_game_mode()
+        return grp
+
+    # ---- game mode switches: read every refresh, changed only through the root service -------
+    def refresh_control(self, force=False):
+        """One status read at a time. force: a read that started before the last change does not count, so ask again
+        as soon as the running one is back."""
+        if self.control_busy:
+            if force:
+                self.control_again = True
+            return
+        self.control_busy = True
+        self.control_epoch = self.change_epoch
+        self.cworker.request.emit()
+
+    @pyqtSlot(object, object)
+    def apply_control(self, status, error):
+        self.control_busy = False
+        self.gm_status, self.gm_error = status, error
+        for f, epoch in list(self.gm_settle.items()):
+            if epoch <= self.control_epoch:       # this read started after the change: the box may move now
+                del self.gm_settle[f]
+                self.gm_pending.discard(f)
+        self.render_game_mode()
+        if self.control_again:
+            self.control_again = False
+            self.refresh_control()
+
+    def render_game_mode(self):
+        for f in norn_switches.FEATURES:
+            if f in self.gm_pending:
+                continue                          # keeps showing the real value, disabled, until the answer
+            v = norn_switches.view(f, self.gm_status, self.gm_error)
+            self.gm_view[f] = v
+            self.gm_boxes[f].setChecked(v["checked"])
+            self.gm_boxes[f].setEnabled(v["enabled"])
+            self.gm_labels[f].setText(v["text"])
+        self.sync_tray_actions()
+
+    def on_gm_clicked(self, feature, checked):
+        """Never optimistic: the box goes back to the real value at once and moves only when the service says so."""
+        cb = self.gm_boxes[feature]
+        cb.setChecked(self.gm_view[feature]["checked"])
+        cb.setEnabled(False)
+        self.gm_pending.add(feature)
+        self.gm_msg.setText("")
+        self.gm_labels[feature].setText("waiting for the root service...")
+        self.sync_tray_actions()
+        self.sworker.request.emit(feature, checked)
+
+    @pyqtSlot(str, str)
+    def set_done(self, feature, problem):
+        self.gm_msg.setText(problem)
+        if problem:
+            self.gm_pending.discard(feature)      # nothing changed: back to the real value now
+        else:
+            self.change_epoch += 1                # stays pending until a status read that started after this
+            self.gm_settle[feature] = self.change_epoch
+        self.render_game_mode()
+        self.refresh_control(force=True)
+
+    # ---- tray ----------------------------------------------------------------------------
+    def tray_active(self):
+        return self.tray is not None and bool(self.tray_probe())
+
+    def tray_icon(self):
+        light = QApplication.palette().windowText().color().lightness()
+        return load_icon(norn_ui.tray_icon_name(light))
+
+    def build_tray(self):
+        self.tray = QSystemTrayIcon(self.tray_icon(), self)
+        self.tray.setToolTip("Norn: no game running")
+        menu = QMenu(self)
+        self.tray_menu = menu
+        menu.addAction("Open").triggered.connect(lambda *_: self.present())
+        menu.addSeparator()
+        self.tray_acts = {}
+        for f in norn_switches.FEATURES:
+            act = QAction(norn_switches.TITLES[f], menu, checkable=True)
+            act.triggered.connect(lambda checked, feature=f: self.on_gm_clicked(feature, checked))
+            menu.addAction(act)
+            self.tray_acts[f] = act
+        menu.addSeparator()
+        self.tray_autostart = QAction(AUTOSTART_TEXT, menu, checkable=True)
+        self.tray_autostart.triggered.connect(self.on_autostart)
+        menu.addAction(self.tray_autostart)
+        menu.addAction("Quit").triggered.connect(lambda *_: self.quit_all())
+        menu.aboutToShow.connect(self.on_menu_show)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.on_tray_activated)
+        self.tray.show()
+        self.tray_timer.start()
+        self.sync_tray_actions()
+        self.render_autostart()
+
+    def sync_tray_actions(self):
+        """The menu shows the same state, pending and disabled logic as the checkboxes."""
+        if self.tray is None:
+            return
+        for f, act in self.tray_acts.items():
+            v, title = self.gm_view[f], norn_switches.TITLES[f]
+            waiting = f in self.gm_pending
+            act.setChecked(v["checked"])
+            act.setEnabled(v["enabled"] and not waiting)
+            act.setText(title + (" (waiting...)" if waiting else "" if v["enabled"] else " (%s)" % v["text"]))
+
+    def on_menu_show(self):
+        self.refresh_control(force=True)              # the only time the service is asked while hidden
+
+    def on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.present()
+
+    def present(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def start_hidden(self):
+        self.hide()
+        self.tip_timer.start()
+        self.refresh_light()
+
+    def quit_all(self):
+        self.quitting = True
+        self.close()
+
+    def check_tray(self):
+        """The tray went away while the window is hidden: show the window again, nothing else would be left."""
+        ok = bool(self.tray_probe())
+        if self.tray is None:
+            return
+        if not ok and not self.isVisible():
+            self.present()
+        elif ok and not self.tray.isVisible():
+            self.tray.show()
+
+    def refresh_light(self):
+        if not self.light_busy:
+            self.light_busy = True
+            self.worker.light.emit()
+
+    @pyqtSlot(object)
+    def apply_light(self, names):
+        self.light_busy = False
+        if names is not None:
+            self.set_tip(names)
+
+    def set_tip(self, names):
+        self.tip_names = names
+        if self.tray is not None:
+            self.tray.setToolTip("Norn: " + (", ".join(names) if names else "no game running"))
+
+    def changeEvent(self, ev):
+        super().changeEvent(ev)
+        if ev.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange) and self.tray is not None:
+            self.tray.setIcon(self.tray_icon())
+
+    # ---- "Start in the tray at login" ---------------------------------------------------
+    def render_autostart(self):
+        state = norn_ui.autostart_state()
+        for w in (self.autostart_cb, getattr(self, "tray_autostart", None)):
+            if w is not None:
+                w.setChecked(state == "on")
+                w.setEnabled(state != "foreign")
+                w.setToolTip("%s exists and is not Norn's; left alone" % norn_ui.autostart_path()
+                             if state == "foreign" else "")
+
+    def on_autostart(self, checked):
+        err = norn_ui.set_autostart(checked, os.path.abspath(__file__))
+        self.render_autostart()
+        if err:
+            self.set_note(err)
 
     def build_health(self):
         w = QWidget()
@@ -262,39 +611,66 @@ class Win(QMainWindow):
         if not self.health_started:
             self.health_started = True
             self.refresh_health()
+        self.tip_timer.stop()
         if not self.timer.isActive():
             self.refresh()
             self.timer.start()
+        self.render_autostart()
 
     def hideEvent(self, ev):
         super().hideEvent(ev)
         self.timer.stop()
+        if self.tray_active() and not self.quitting:
+            self.tip_timer.start()
+            self.refresh_light()
 
     def closeEvent(self, ev):
-        """Never destroy the thread while it still runs (that aborts): wait briefly, and if a collection is
-        still in flight, hide and finish closing when it ends."""
-        self.timer.stop()
-        try:
-            self.worker.ready.disconnect(self.apply)
-        except TypeError:
-            pass
-        try:
-            self.hworker.ready.disconnect(self.apply_health)
-        except TypeError:
-            pass
-        self.thread.quit()
-        self.hthread.quit()
-        if not (self.thread.wait(1500) and self.hthread.wait(1500)):
+        """With a tray, closing only hides (Quit in the tray menu ends the app). Otherwise: never destroy a thread
+        while it still runs (that aborts): wait briefly, and if a collection is still in flight, hide and finish
+        closing when it ends."""
+        if self.tray_active() and not self.quitting:
             ev.ignore()
             self.hide()
-            for t in (self.thread, self.hthread):
+            if not self.ui.get("tray_hint_shown"):
+                self.tray.showMessage("Norn", TRAY_HINT, self.windowIcon(), 8000)
+                self.ui["tray_hint_shown"] = True
+                try:
+                    norn_ui.save_ui(self.ui)
+                except OSError:
+                    pass
+            return
+        self.timer.stop()
+        self.tip_timer.stop()
+        self.tray_timer.stop()
+        if not self.stop_threads(1500):
+            ev.ignore()
+            self.hide()
+            for t in self.all_threads():
                 if not t.isFinished():
                     t.finished.connect(self.maybe_finish_close)
             return
         super().closeEvent(ev)
+        if self.quitting:
+            self.quit_app()
+
+    def all_threads(self):
+        return (self.thread, self.hthread, self.cthread, self.sthread)
+
+    def stop_threads(self, wait_ms):
+        """Stop taking results and end the worker threads. True if they all ended within wait_ms each."""
+        for sig, slot in ((self.worker.ready, self.apply), (self.worker.light_ready, self.apply_light),
+                          (self.hworker.ready, self.apply_health), (self.cworker.ready, self.apply_control),
+                          (self.sworker.done, self.set_done)):
+            try:
+                sig.disconnect(slot)
+            except TypeError:
+                pass
+        for t in self.all_threads():
+            t.quit()
+        return all(t.wait(wait_ms) for t in self.all_threads())
 
     def maybe_finish_close(self):
-        if self.thread.isFinished() and self.hthread.isFinished():
+        if all(t.isFinished() for t in self.all_threads()):
             self.finish_close()
 
     def finish_close(self):
@@ -305,6 +681,7 @@ class Win(QMainWindow):
         QApplication.quit()
 
     def refresh(self):
+        self.refresh_control()
         if not self.busy:
             self.busy = True
             self.worker.request.emit(self.generation)
@@ -317,6 +694,7 @@ class Win(QMainWindow):
         if "error" in d:
             self.status.setText("Could not read status: " + d["error"])
             return
+        self.set_tip(sorted({r[0] for r in d["rows"] if r[2] == "Game"}))
         na = gp.NA
         yn = lambda v: na if v is None else ("running" if v else "not running")
         gm = d["gm"]
@@ -446,11 +824,25 @@ class Win(QMainWindow):
 
 
 def main():
-    app = QApplication(sys.argv)
+    args = [a for a in sys.argv if a != "--tray"]
+    tray_start = len(args) != len(sys.argv)
+    app = QApplication(args)
     app.setApplicationName(gp.APP_ID)
     app.setApplicationDisplayName(gp.APP_NAME)
+    app.setDesktopFileName(norn_ui.DESKTOP_ID)           # Wayland: the window gets the icon of this desktop file
+    app.setWindowIcon(load_icon(norn_ui.DESKTOP_ID))
+    one = SingleInstance()
+    if one.other_running(raise_it=not tray_start):
+        return 0
+    one.listen()
     win = Win()
-    win.show()
+    one.raised.connect(win.present)
+    app.commitDataRequest.connect(lambda *_: setattr(win, "quitting", True))      # logout: closing really closes
+    app.aboutToQuit.connect(lambda: win.stop_threads(1500))
+    if tray_start and win.tray_active():
+        win.start_hidden()
+    else:
+        win.show()
     return app.exec()
 
 

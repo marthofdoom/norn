@@ -1,11 +1,12 @@
 #!/bin/bash
-# sudo ./install.sh              root part: helper service, sysctl file, gamemode GPU file, /etc/norn.conf (all off)
+# sudo ./install.sh              root part: helper service, switches service (D-Bus, polkit), sysctl file, gamemode GPU file,
+#                                /etc/norn.conf (all off)
 # sudo ./install.sh --game-mode  as above, and /etc/norn.conf with CORE_SPLIT and CACHE_SPLIT on (marked file only)
 # ./install.sh --user            per-user part (no sudo): app, watcher service, slice drop-ins, desktop entry
 # sudo ./install.sh uninstall    remove the root part
 # ./install.sh --user uninstall  remove the per-user part
 # Only files carrying MARK are ever replaced or removed; anything else is reported and left alone.
-# Test hooks: ROOT_PREFIX (prepended to /usr/local and /etc; also lifts the root check), PROC_SWAPS, DRM_DIR.
+# Test hooks: ROOT_PREFIX (prepended to /usr/local, /etc and /var; also lifts the root check), PROC_SWAPS, DRM_DIR.
 set -uo pipefail
 APP_NAME="Norn"            # display name, used in messages only
 APP_ID=norn                # stem of installed file and unit names
@@ -24,6 +25,15 @@ fail() { FAILED+=("$1"); warn "failed: $1"; }
 
 # run NAME CMD...: run a step; record it by name if it fails.
 run() { local n=$1; shift; "$@" || { fail "$n"; return 1; }; }
+
+APP_REV=io.github.marthofdoom.norn   # app id: desktop file and icon names
+ICONS="$APP_REV $APP_REV-tray-dark $APP_REV-tray-light"
+
+# quiet_remove FILE: delete only if we wrote it; say nothing about any other file (old names, optional files).
+quiet_remove() {
+    [ -e "$1" ] && [ ! -L "$1" ] && grep -qs "$MARK" "$1" && rm -f "$1" && note "removed $1"
+    return 0
+}
 
 # directives FILE: the file without comments and blank lines.
 directives() { grep -vE '^[[:space:]]*([#;]|$)' "$1"; }
@@ -110,13 +120,51 @@ install_conf() {
     fi
 }
 
+# Files of the switches service (norn-control). Locations that dbus 1.16 and polkit 126 read on Debian 13:
+# activation files in /usr/local/share/dbus-1/system-services, policy in /etc/dbus-1/system.d,
+# polkit actions in /usr/local/share/polkit-1/actions (see man dbus-daemon and man polkit).
+CTL_NAME=io.github.marthofdoom.norn.Control
+CTL_SWITCH_RE='^(CORE_SPLIT|CACHE_SPLIT|PAUSE)=(on|off)$'
+
+# reload_units: daemon-reload, once per run. True if it worked.
+UNITS_RELOADED=
+reload_units() {
+    [ -n "$UNITS_RELOADED" ] && return 0
+    run "daemon-reload" systemctl daemon-reload && UNITS_RELOADED=1
+}
+
+# control_files: print "SOURCE DEST MODE" for each file of the switches service.
+control_files() {
+    local etc=$RP/etc share=$RP/usr/local/share
+    echo "root/$APP_ID-control $RP/usr/local/libexec/$APP_ID-control 755"
+    echo "root/$APP_ID-control.service $etc/systemd/system/$APP_ID-control.service 644"
+    echo "root/$CTL_NAME.service $share/dbus-1/system-services/$CTL_NAME.service 644"
+    echo "root/$CTL_NAME.conf $etc/dbus-1/system.d/$CTL_NAME.conf 644"
+    echo "root/io.github.marthofdoom.norn.policy $share/polkit-1/actions/io.github.marthofdoom.norn.policy 644"
+}
+
 root_install() {
     need_sudo_uid
-    local sbin=$RP/usr/local/sbin etc=$RP/etc card tmp helper_ok=0 unit_ok=0
+    local sbin=$RP/usr/local/sbin etc=$RP/etc card tmp helper_ok=0 unit_ok=0 src dest mode ctl_n=0 ctl_ok=0 pol_ok=0
     check_deps "command -v python3|python3|python|python3" "command -v gamemoded|gamemode|gamemode|gamemode" \
+        "python3 -c 'import dbus'|python3-dbus|python-dbus|python3-dbus" \
+        "python3 -c 'import gi'|python3-gi|python-gobject|python-gobject" \
+        "command -v pkcheck|polkitd|polkit|polkit" \
         || warn "continuing; install the packages above"
     put_file root/norn "$sbin/$APP_ID" 755 && helper_ok=1
     put_file "root/$APP_ID@.service" "$etc/systemd/system/$APP_ID@.service" 644 && unit_ok=1
+    while read -r src dest mode; do
+        ctl_n=$((ctl_n + 1))
+        if put_file "$src" "$dest" "$mode"; then ctl_ok=$((ctl_ok + 1)); [[ $dest == *.policy ]] && pol_ok=1; fi
+    done < <(control_files)
+    [ "$ctl_ok" = "$ctl_n" ] || warn "the switches service is incomplete; the window will show the switches as unavailable"
+    if [ "$ctl_ok" != 0 ]; then
+        # a running norn-control is stopped so the new code is used; D-Bus starts it again on the next call
+        reload_units && run "stop $APP_ID-control" systemctl stop "$APP_ID-control.service"
+        run "reload dbus" systemctl reload dbus.service                    # never a restart
+        # polkitd does not see an actions directory created after it started
+        [ "$pol_ok" = 0 ] || run "reload polkit" systemctl reload polkit.service
+    fi
     tmp=$(mktemp) || { fail "mktemp"; tmp=; }
     if [ -n "$tmp" ]; then
         if grep -qs zram "$PROC_SWAPS"; then cp root/90-norn.conf "$tmp"
@@ -136,7 +184,7 @@ root_install() {
     fi
     install_conf "$etc/norn.conf"
     if [ $helper_ok = 1 ] && [ $unit_ok = 1 ]; then
-        run "daemon-reload" systemctl daemon-reload \
+        reload_units \
             && run "enable $APP_ID@$SUDO_UID" systemctl enable "$APP_ID@$SUDO_UID.service" \
             && run "restart $APP_ID@$SUDO_UID" systemctl restart "$APP_ID@$SUDO_UID.service"
     else
@@ -145,28 +193,50 @@ root_install() {
     finish "$APP_NAME: root part installed for user id $SUDO_UID. Now run ./install.sh --user as that user."
 }
 
+# remove_switches: delete the UID.switches files norn-control wrote (strictly KEY=on|off lines of our three keys), then
+# the directory if it is empty. Anything else in there is left alone.
+remove_switches() {
+    local d=$RP/var/lib/$APP_ID f
+    for f in "$d"/[0-9]*.switches; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        if [ -n "$(cat "$f")" ] && ! grep -qvE "$CTL_SWITCH_RE" "$f"; then
+            if rm -f "$f"; then note "removed $f"; else fail "remove $f"; fi
+        else warn "$f was not written by $APP_NAME; left in place"; SKIPPED+=("$f"); fi
+    done
+    for f in "$d"/[0-9]*.switches.tmp[0-9]*; do                   # left by a crash while writing
+        [ -f "$f" ] && [ ! -L "$f" ] && rm -f "$f"
+    done
+    rmdir "$d" 2>/dev/null
+}
+
 root_uninstall() {
     need_sudo_uid
-    local sbin=$RP/usr/local/sbin etc=$RP/etc u units
+    local sbin=$RP/usr/local/sbin etc=$RP/etc u units src dest mode
     units=$( { systemctl list-units --all --plain --no-legend "$APP_ID@*.service"
                systemctl list-unit-files --plain --no-legend "$APP_ID@*.service"; } 2>/dev/null \
              | grep -oE "$APP_ID@[0-9]+\.service"; echo "$APP_ID@$SUDO_UID.service" )
     for u in $(echo "$units" | sort -u); do
         systemctl disable --now "$u" 2>/dev/null
     done
+    while read -r src dest mode; do remove_file "$dest"; done < <(control_files)
     remove_file "$sbin/$APP_ID"
     remove_file "$etc/systemd/system/$APP_ID@.service"
     remove_file "$etc/sysctl.d/90-$APP_ID.conf"
     remove_file "$etc/gamemode.ini"
     remove_file "$etc/norn.conf"
     run "daemon-reload" systemctl daemon-reload
+    run "reload dbus" systemctl reload dbus.service
+    run "reload polkit" systemctl reload polkit.service
+    systemctl stop "$APP_ID-control.service" 2>/dev/null          # after the reloads; then its switches are removed
+    remove_switches
     finish "$APP_NAME: removed. Swap and reclaim settings revert at the next boot."
 }
 
 user_install() {
     [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
     local lib=$HOME/.local/lib/$APP_ID bin=$HOME/.local/bin cfg=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-    local apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications f d tmp
+    local data=${XDG_DATA_HOME:-$HOME/.local/share}
+    local apps=$data/applications icons=$data/icons/hicolor/scalable/apps f d tmp
     check_deps "python3 -c 'import PyQt6.QtWidgets'|python3-pyqt6|python-pyqt6|python3-pyqt6" \
         "python3 -c 'import dbus'|python3-dbus|python-dbus|python3-dbus" \
         "command -v gamemoded|gamemode|gamemode|gamemode" || warn "continuing; install the packages above"
@@ -178,9 +248,11 @@ user_install() {
         else fail "mktemp"; fi
     done
     if tmp=$(mktemp); then
-        sed "s|@BINDIR@|$bin|" user/norn-gui.desktop > "$tmp"
-        put_file "$tmp" "$apps/norn-gui.desktop" 644; rm -f "$tmp"
+        sed "s|@BINDIR@|$bin|" "user/$APP_REV.desktop" > "$tmp"
+        put_file "$tmp" "$apps/$APP_REV.desktop" 644; rm -f "$tmp"
     else fail "mktemp"; fi
+    quiet_remove "$apps/norn-gui.desktop"                       # the name before the app id was used
+    for f in $ICONS; do put_file "assets/$f.svg" "$icons/$f.svg" 644; done
     put_file user/norn-watch.service "$cfg/norn-watch.service" 644
     for d in gaming.slice.d session.slice.d app-steam@.service.d app-.service.d; do
         for f in user/$d/*.conf; do put_file "$f" "$cfg/$d/$(basename "$f")" 644 dropin; done
@@ -194,14 +266,18 @@ user_install() {
 user_uninstall() {
     [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
     local lib=${HOME:?}/.local/lib/$APP_ID bin=${HOME:?}/.local/bin cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config}/systemd/user
-    local apps=${XDG_DATA_HOME:-${HOME:?}/.local/share}/applications f d
+    local data=${XDG_DATA_HOME:-${HOME:?}/.local/share}
+    local apps=$data/applications icons=$data/icons/hicolor/scalable/apps f d
     systemctl --user disable --now norn-watch.service 2>/dev/null
     remove_file "$cfg/norn-watch.service"
     for d in gaming.slice.d session.slice.d app-steam@.service.d app-.service.d; do
         for f in user/$d/*.conf; do remove_file "$cfg/$d/$(basename "$f")"; done
         rmdir "${cfg:?}/${d:?}" 2>/dev/null
     done
-    remove_file "$apps/norn-gui.desktop"
+    remove_file "$apps/$APP_REV.desktop"
+    quiet_remove "$apps/norn-gui.desktop"
+    for f in $ICONS; do remove_file "$icons/$f.svg"; done
+    quiet_remove "${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/$APP_REV.desktop"     # "Start in the tray at login"
     remove_file "$bin/norn-watch"; remove_file "$bin/norn-gui"
     for f in src/*.py; do remove_file "$lib/$(basename "$f")"; done
     rmdir "${lib:?}" 2>/dev/null

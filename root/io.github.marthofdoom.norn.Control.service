@@ -1,0 +1,6 @@
+# norn-managed-file
+[D-BUS Service]
+Name=io.github.marthofdoom.norn.Control
+Exec=/bin/false
+User=root
+SystemdService=norn-control.service

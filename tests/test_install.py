@@ -223,6 +223,149 @@ class ConfInstall(Base):
         self.assertEqual(self.conf(), "CORE_SPLIT=on\n")
 
 
+class ControlInstall(Base):
+    FILES = ("usr/local/libexec/norn-control", "etc/systemd/system/norn-control.service",
+             "usr/local/share/dbus-1/system-services/io.github.marthofdoom.norn.Control.service",
+             "etc/dbus-1/system.d/io.github.marthofdoom.norn.Control.conf",
+             "usr/local/share/polkit-1/actions/io.github.marthofdoom.norn.policy")
+
+    def switches(self, name="4242.switches", text="CORE_SPLIT=on\nPAUSE=off\n"):
+        d = self.p("var/lib/norn")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+        return os.path.join(d, name)
+
+    def test_install_rerun_and_uninstall(self):
+        r = self.sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.FILES:
+            self.assertTrue(os.path.exists(self.p(f)), f)
+            with open(self.p(f)) as fh:
+                self.assertIn("norn-managed-file", fh.read(), f)
+        self.assertTrue(os.access(self.p(self.FILES[0]), os.X_OK))
+        with open(self.p(self.FILES[0])) as fh:
+            self.assertEqual(fh.readline(), "#!/usr/bin/python3 -I\n")
+        c = self.calls()
+        self.assertIn("systemctl reload dbus.service", c)
+        self.assertFalse([x for x in c if "dbus" in x and ("restart" in x or "stop" in x or "disable" in x)])
+        self.assertFalse([x for x in c if "norn-control" in x and ("enable" in x or "restart" in x)])   # D-Bus activated
+        self.assertEqual(self.sh().returncode, 0)                                   # rerun is fine
+        self.assertEqual(self.calls().count("systemctl reload dbus.service"), 2)
+        self.switches()
+        r = self.sh("uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in self.FILES:
+            self.assertFalse(os.path.exists(self.p(f)), f)
+        self.assertFalse(os.path.exists(self.p("var/lib/norn")))                    # switches removed, then the empty dir
+        c = self.calls()
+        self.assertIn("systemctl stop norn-control.service", c)
+        self.assertEqual(c.count("systemctl reload dbus.service"), 3)
+        self.assertFalse([x for x in c if "dbus" in x and "restart" in x])
+
+    def stub_with_marks(self):
+        """systemctl that records, for the steps whose order matters, what was on disk at that moment."""
+        m = self.tmp.name + "/marks"
+        body = ('case "$*" in\n'
+                '  "stop norn-control.service") [ -e "%(sw)s" ] && echo "stop:switches-present" >> "%(m)s" || echo "stop:switches-gone" >> "%(m)s";;\n'
+                '  "reload dbus.service") [ -e "%(pol)s" ] && echo "dbus:files-present" >> "%(m)s" || echo "dbus:files-gone" >> "%(m)s";;\n'
+                '  "reload polkit.service") [ -e "%(pol)s" ] && echo "polkit:files-present" >> "%(m)s" || echo "polkit:files-gone" >> "%(m)s";;\n'
+                'esac' % dict(sw=self.p("var/lib/norn/4242.switches"), m=m, pol=self.p(self.FILES[4])))
+        self.stub_script("systemctl", body)
+        return m
+
+    def test_polkit_is_reloaded_after_install_rerun_and_uninstall(self):
+        self.assertEqual(self.sh().returncode, 0)
+        self.assertEqual(self.calls().count("systemctl reload polkit.service"), 1)
+        self.sh()
+        self.assertEqual(self.calls().count("systemctl reload polkit.service"), 2)
+        self.sh("uninstall")
+        self.assertEqual(self.calls().count("systemctl reload polkit.service"), 3)
+        self.assertFalse([c for c in self.calls() if "restart polkit" in c or "restart dbus" in c])
+
+    def test_a_failed_polkit_reload_is_named_in_both_directions(self):
+        self.stub_script("systemctl", 'case "$*" in "reload polkit.service") exit 1;; esac')
+        r = self.sh()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("reload polkit", r.stderr)
+        r = self.sh("uninstall")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("reload polkit", r.stderr)
+
+    def test_a_running_control_service_is_stopped_after_daemon_reload_on_install(self):
+        self.sh()
+        c = self.calls()
+        self.assertIn("systemctl stop norn-control.service", c)
+        self.assertLess(c.index("systemctl daemon-reload"), c.index("systemctl stop norn-control.service"))
+        self.assertEqual(c.count("systemctl daemon-reload"), 1)                     # once, not twice
+        self.assertLess(c.index("systemctl stop norn-control.service"), c.index("systemctl enable norn@4242.service"))
+
+    def test_uninstall_order_files_then_reloads_then_stop_then_switches(self):
+        self.sh()
+        self.switches()
+        m = self.stub_with_marks()
+        os.unlink(self.log)                                                         # only the uninstall's calls
+        self.assertEqual(self.sh("uninstall").returncode, 0)
+        with open(m) as f:
+            marks = f.read().split()
+        self.assertEqual(marks, ["dbus:files-gone", "polkit:files-gone", "stop:switches-present"])
+        c = self.calls()
+        order = [c.index("systemctl daemon-reload"), c.index("systemctl reload dbus.service"),
+                 c.index("systemctl reload polkit.service"), c.index("systemctl stop norn-control.service")]
+        self.assertEqual(order, sorted(order))
+        self.assertFalse(os.path.exists(self.p("var/lib/norn")))
+
+    def test_stale_temporary_files_are_removed_on_uninstall_but_other_files_stay(self):
+        self.switches("4242.switches.tmp777", "x")
+        keep = self.switches("odd.tmp", "keep")
+        self.switches()
+        self.assertEqual(self.sh("uninstall").returncode, 0)
+        self.assertFalse(os.path.exists(self.p("var/lib/norn/4242.switches.tmp777")))
+        self.assertTrue(os.path.exists(keep))
+
+    def test_uninstall_removes_only_switches_files_we_wrote(self):
+        mine = self.switches()
+        odd = [self.switches("5.switches", "CORE_SPLIT=on\nother stuff\n"), self.switches("notes.txt", "keep\n"),
+               self.switches("6.switches", "")]
+        r = self.sh("uninstall")
+        self.assertEqual(r.returncode, 1)                                            # something was left alone
+        self.assertFalse(os.path.exists(mine))
+        for f in odd:
+            self.assertTrue(os.path.exists(f), f)
+        self.assertIn("5.switches", r.stderr)
+
+    def test_a_foreign_file_is_skipped_and_named(self):
+        os.makedirs(self.p("etc/dbus-1/system.d"))
+        with open(self.p(self.FILES[3]), "w") as f:
+            f.write("<busconfig/>\n")
+        r = self.sh()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(self.p(self.FILES[3]), r.stderr)
+        with open(self.p(self.FILES[3])) as f:
+            self.assertEqual(f.read(), "<busconfig/>\n")
+        self.assertIn("incomplete", r.stderr)
+        r = self.sh("uninstall")
+        with open(self.p(self.FILES[3])) as f:
+            self.assertEqual(f.read(), "<busconfig/>\n")
+        self.assertFalse(os.path.exists(self.p(self.FILES[0])))
+
+    def test_installed_files_match_the_sources(self):
+        self.sh()
+        for src, dest in zip(("norn-control", "norn-control.service", "io.github.marthofdoom.norn.Control.service",
+                              "io.github.marthofdoom.norn.Control.conf", "io.github.marthofdoom.norn.policy"), self.FILES):
+            with open(os.path.join(_path.ROOT, "root", src)) as a, open(self.p(dest)) as b:
+                self.assertEqual(a.read(), b.read(), src)
+
+    def test_unit_is_hardened(self):
+        with open(os.path.join(_path.ROOT, "root", "norn-control.service")) as f:
+            text = f.read()
+        for line in ("Type=dbus", "BusName=io.github.marthofdoom.norn.Control", "ProtectSystem=strict",
+                     "ReadWritePaths=/var/lib/norn", "ProtectHome=yes", "PrivateTmp=yes", "NoNewPrivileges=yes",
+                     "RestrictAddressFamilies=AF_UNIX", "CapabilityBoundingSet=\n"):
+            self.assertIn(line, text)
+        self.assertNotIn("[Install]", text)                                          # started by D-Bus only
+
+
 class UserInstall(Base):
     def dropin(self, text):
         p = self.home + "/.config/systemd/user/gaming.slice.d/50-memory.conf"
@@ -256,6 +399,50 @@ class UserInstall(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         left = [os.path.join(d, f) for d, _, fs in os.walk(self.home) for f in fs]
         self.assertEqual(left, [])
+
+    def test_icons_desktop_file_rename_and_upgrade(self):
+        d = self.home + "/.local/share"
+        old = d + "/applications/norn-gui.desktop"
+        os.makedirs(os.path.dirname(old))
+        with open(old, "w") as f:
+            f.write("[Desktop Entry]\nName=Norn\n# norn-managed-file\n")
+        r = self.sh("--user")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(old))                                       # our old file is gone
+        with open(d + "/applications/io.github.marthofdoom.norn.desktop") as f:
+            t = f.read()
+        self.assertIn("Icon=io.github.marthofdoom.norn\n", t)
+        self.assertIn("Exec=%s/.local/bin/norn-gui" % self.home, t)
+        for n in ("io.github.marthofdoom.norn", "io.github.marthofdoom.norn-tray-dark", "io.github.marthofdoom.norn-tray-light"):
+            p = "%s/icons/hicolor/scalable/apps/%s.svg" % (d, n)
+            with open(p) as f:
+                self.assertIn("norn-managed-file", f.read())
+        self.assertTrue(os.path.exists(self.home + "/.local/lib/norn/norn_ui.py"))
+        self.assertEqual(self.sh("--user").returncode, 0)                           # rerun
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        left = [os.path.join(a, b) for a, _, fs in os.walk(self.home) for b in fs]
+        self.assertEqual(left, [])
+
+    def test_a_foreign_old_desktop_file_and_autostart_file_are_left_alone(self):
+        old = self.home + "/.local/share/applications/norn-gui.desktop"
+        auto = self.home + "/.config/autostart/io.github.marthofdoom.norn.desktop"
+        for p in (old, auto):
+            os.makedirs(os.path.dirname(p))
+            with open(p, "w") as f:
+                f.write("mine\n")
+        self.assertEqual(self.sh("--user").returncode, 0)
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        for p in (old, auto):
+            with open(p) as f:
+                self.assertEqual(f.read(), "mine\n")
+
+    def test_our_autostart_file_goes_on_uninstall(self):
+        auto = self.home + "/.config/autostart/io.github.marthofdoom.norn.desktop"
+        os.makedirs(os.path.dirname(auto))
+        with open(auto, "w") as f:
+            f.write("[Desktop Entry]\n# norn-managed-file\n")
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        self.assertFalse(os.path.exists(auto))
 
     def test_failed_install_step_is_reported(self):
         self.stub_script("systemctl", 'case "$2" in daemon-reload) exit 1;; esac')

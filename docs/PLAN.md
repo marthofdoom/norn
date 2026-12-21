@@ -12,7 +12,7 @@ GameMode, adds what it lacks, and will profile games to keep only the settings t
 
 ## Phase 2: Game Mode
 Switched on when a game starts and undone when it exits.
-Done (settings in `/etc/norn.conf`, read by the root service at start):
+Done (settings in `/etc/norn.conf`, re-read by the root service within seconds of a change):
 - Real game versus launcher: a mod-manager tree counts only while a game program runs; GameMode registration
   and a game-active signal file follow that.
 - L3 cache: whole cache for games, a few ways for background work (resctrl).
@@ -20,10 +20,14 @@ Done (settings in `/etc/norn.conf`, read by the root service at start):
 - Pause chosen background jobs and resume them afterwards. Guests are never paused.
 - Health tab in the window (read-only, "Intentional" marks).
 - Non-Steam shortcut names.
+- In-app switches for the core split, the cache split and pausing, through a small root D-Bus service
+  (`norn-control`) that accepts only `GetStatus` and `SetFeature(core_split|cache_split|pause, on)`, authorises
+  with polkit and stores only `/var/lib/norn/<uid>.switches`. The helper applies changes mid-game and reports
+  what is supported and applied in `/run/norn/<uid>.status`. Which jobs, cores and cache size are used stays in
+  `/etc/norn.conf`.
+- Tray icon: closing hides the window, a menu with the switches, one instance per user, optional start in the tray.
 
 Next:
-- In-app toggles for each feature, with the root service accepting only a fixed list of validated settings over
-  D-Bus with polkit.
 - GPU: full clocks or a fixed, sustainable clock. Raising the power limit is off by default.
 - Norn never changes firmware settings or CPU clock limits.
 

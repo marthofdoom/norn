@@ -54,6 +54,30 @@ class FakeHealth:
         return [dict(id=i, item=n, status=s, found=f, todo=t, marked=False) for i, n, s, f, t in FAKE_HEALTH]
 
 
+def _feat(**kw):
+    f = {"configured": False, "supported": True, "applied": False, "reason": "", "switch": None, "stored": None,
+         "pending": False}
+    f.update(kw)
+    return f
+
+
+class FakeControl:
+    """Made-up answers of the root service; a change is accepted at once."""
+
+    def __init__(self):
+        self.st = {"uid": 1234, "helper": "ok", "conf": "ok", "game_active": True, "switches_error": "", "features": {
+            "core_split": _feat(configured=True, applied=True, switch="on", stored="on"),
+            "cache_split": _feat(supported=False, reason="this CPU has no cache allocation"),
+            "pause": _feat(configured=False, switch="off", stored="off")}}
+
+    def status(self):
+        return self.st
+
+    def set(self, name, on):
+        self.st["features"][name].update(configured=on, applied=on, stored="on" if on else "off",
+                                         switch="on" if on else "off")
+
+
 class FakeCollector:
     def collect(self):
         d = dict(FAKE)
@@ -80,7 +104,7 @@ def main():
     gui = __import__("importlib").util.module_from_spec(mod)
     mod.loader.exec_module(gui)
     os.environ["NORN_HEALTH"] = os.path.join(cfg, "health.json")
-    w = gui.Win(FakeCollector(), FakeHealth())
+    w = gui.Win(FakeCollector(), FakeHealth(), FakeControl())
     w.resize(1100, 700)
     w.show()
     pump()
@@ -94,7 +118,19 @@ def main():
     w.centralWidget().setCurrentIndex(0)
     assert w.list.topLevelItemCount() == 1 and w.active.topLevelItemCount() == 4
     assert w.list.topLevelItem(0).text(2) == "running"
+    boxes = w.gm_boxes
+    assert [boxes[f].isChecked() for f in ("core_split", "cache_split", "pause")] == [True, False, False]
+    assert [boxes[f].isEnabled() for f in ("core_split", "cache_split", "pause")] == [True, False, True]
+    assert w.gm_labels["core_split"].text() == "active now"
+    assert w.gm_labels["cache_split"].text() == "this CPU has no cache allocation"
+    assert not w.windowIcon().isNull()
     w.grab().save(os.path.join(shots, "main.png"))
+    boxes["pause"].click()                                          # accepted by the fake service
+    for _ in range(50):
+        pump(50)
+        if boxes["pause"].isChecked() and boxes["pause"].isEnabled():
+            break
+    assert boxes["pause"].isChecked() and w.gm_labels["pause"].text() == "active now", w.gm_labels["pause"].text()
 
     w.entry.setText("Overlay Tool")
     w.on_typed()

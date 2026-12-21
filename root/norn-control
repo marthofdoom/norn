@@ -1,0 +1,368 @@
+#!/usr/bin/python3 -I
+# norn-managed-file
+"""Root D-Bus service for Norn's in-app switches. D-Bus activated on the system bus; exits after 60 s idle.
+
+Bus name, interface and name of the object path (/ instead of .): io.github.marthofdoom.norn.Control
+Exactly two methods, nothing else:
+  GetStatus() -> s            JSON for the CALLER's uid: the helper's /run/norn/UID.status plus the stored switches.
+                              No authorisation needed; the answer holds nothing secret.
+  SetFeature(s feature, b on) feature is core_split, cache_split or pause; anything else is a D-Bus error. Needs
+                              polkit io.github.marthofdoom.norn.set-feature (asked asynchronously, so a password
+                              prompt never blocks GetStatus). Any error or timeout from polkit is a denial.
+The caller's uid is the one the bus daemon reports for its unique name, never an argument. Uid 0 and uids without an
+enabled norn@UID.service are refused. The only thing stored is /var/lib/norn/UID.switches (KEY=on|off lines for
+CORE_SPLIT, CACHE_SPLIT, PAUSE); /etc/norn.conf is never written. Which jobs, cores and cache size are used stays
+in /etc/norn.conf.
+
+Test hooks: SWITCH_DIR (default /var/lib/norn), STATE_DIR (default /run/norn), OWNER (uid that must own the files,
+default 0), POLKIT_TIMEOUT (seconds, default 120), IDLE_EXIT (seconds, default 60), MIN_GAP (default 1); the bus is chosen by the
+usual DBUS_SYSTEM_BUS_ADDRESS.
+"""
+import json
+import os
+import secrets
+import stat
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+E = os.environ
+NAME = "io.github.marthofdoom.norn.Control"
+PATH = "/io/github/marthofdoom/norn/Control"
+ACTION = "io.github.marthofdoom.norn.set-feature"
+FEATURES = {"core_split": "CORE_SPLIT", "cache_split": "CACHE_SPLIT", "pause": "PAUSE"}
+KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE")
+SWITCH_DIR = E.get("SWITCH_DIR", "/var/lib/norn")
+STATE_DIR = E.get("STATE_DIR", "/run/norn")
+OWNER = int(E.get("OWNER", "0"))
+STALE_AFTER = 90            # seconds; the helper refreshes the status file at least every 30
+MAX_PENDING = 4             # authorisation requests waiting at once, all users together
+MAX_FILE = 65536
+
+
+def _num(name, default):
+    try:
+        return float(E.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+POLKIT_TIMEOUT = _num("POLKIT_TIMEOUT", 120)
+IDLE_EXIT = _num("IDLE_EXIT", 60)
+MIN_GAP = _num("MIN_GAP", 1)         # seconds between two stored changes of one uid
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class ControlError(dbus.DBusException):
+    _dbus_error_name = NAME + ".Error.Failed"
+
+
+class Refused(ControlError):
+    _dbus_error_name = NAME + ".Error.Refused"
+
+
+class Denied(ControlError):
+    _dbus_error_name = NAME + ".Error.NotAuthorized"
+
+
+class Busy(ControlError):
+    _dbus_error_name = NAME + ".Error.Busy"
+
+
+class TryAgain(ControlError):
+    _dbus_error_name = NAME + ".Error.TryAgain"
+
+
+class BadArgument(ControlError):
+    _dbus_error_name = "org.freedesktop.DBus.Error.InvalidArgs"
+
+
+# ---- files ----------------------------------------------------------------------------------------
+
+def safe_dir(path):
+    """The directory is a real directory owned by OWNER that nobody else can write."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == OWNER and not st.st_mode & 0o022
+
+
+def safe_file(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode) and st.st_uid == OWNER and not st.st_mode & 0o022 and st.st_size <= MAX_FILE:
+        return st
+    return None
+
+
+def read_switches(uid):
+    """({KEY: bool}, error text). A missing file is ({}, ""); a corrupt or wrongly owned one is ({}, why)."""
+    path = "%s/%d.switches" % (SWITCH_DIR, uid)
+    if not os.path.lexists(path):
+        return {}, ""
+    if not safe_dir(SWITCH_DIR) or safe_file(path) is None:
+        return {}, "the switches file is not owned by root or not safe; ignored"
+    try:
+        with open(path, encoding="ascii") as f:
+            text = f.read()
+    except (OSError, ValueError):
+        return {}, "the switches file is unreadable; ignored"
+    out = {}
+    for line in text.splitlines():
+        key, sep, val = line.partition("=")
+        if not sep or key not in KEYS or val not in ("on", "off") or key in out:
+            return {}, "the switches file is corrupt; ignored"
+        out[key] = val == "on"
+    return out, ""
+
+
+def write_switch(uid, key, on):
+    """Set one key; the other keys are kept when the file is valid, dropped when it is not. Atomic, fsynced."""
+    if not safe_dir(SWITCH_DIR):
+        raise OSError("%s is not a root-owned directory only root can write" % SWITCH_DIR)
+    cur, _err = read_switches(uid)
+    cur[key] = on
+    text = "".join("%s=%s\n" % (k, "on" if cur[k] else "off") for k in KEYS if k in cur)
+    path = "%s/%d.switches" % (SWITCH_DIR, uid)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, text.encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(SWITCH_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def remove_stale_temp_files():
+    """A crash between creating and renaming a temporary file leaves UID.switches.tmpPID behind."""
+    if not safe_dir(SWITCH_DIR):
+        return
+    try:
+        names = os.listdir(SWITCH_DIR)
+    except OSError:
+        return
+    for n in names:
+        head, sep, tail = n.partition(".switches.tmp")
+        if sep and head.isdigit() and tail.isdigit():
+            try:
+                os.unlink(os.path.join(SWITCH_DIR, n))
+                log("removed stale %s" % n)
+            except OSError:
+                pass
+
+
+def read_status(uid):
+    """(status dict or None, age in seconds or None, error text)."""
+    path = "%s/%d.status" % (STATE_DIR, uid)
+    st = safe_file(path)
+    if st is None:
+        return None, None, ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or not isinstance(d.get("features"), dict):
+            raise ValueError
+    except (OSError, ValueError):
+        return None, None, "the status file is unreadable"
+    return d, max(time.time() - st.st_mtime, 0.0), ""
+
+
+def build_status(uid):
+    sw, sw_err = read_switches(uid)
+    st, age, err = read_status(uid)
+    if st is None:
+        helper, why = "not running", err or "the root service is not running"
+    elif age > STALE_AFTER:
+        helper, why = "stale", "the root service is not responding (status is %d s old)" % age
+    else:
+        helper, why = "ok", ""
+    feats = {}
+    for name, key in FEATURES.items():
+        stored = {True: "on", False: "off"}.get(sw.get(key))
+        f = st["features"].get(name) if helper == "ok" and isinstance(st["features"].get(name), dict) else None
+        if f is None:
+            f = {"configured": False, "supported": False, "applied": False, "reason": why or "no status", "switch": None}
+        f = {"configured": bool(f.get("configured")), "supported": bool(f.get("supported")),
+             "applied": bool(f.get("applied")), "reason": str(f.get("reason", ""))[:200], "switch": f.get("switch")}
+        f["stored"] = stored
+        f["pending"] = helper == "ok" and stored != f["switch"]
+        feats[name] = f
+    return {"uid": uid, "helper": helper, "conf": str(st.get("conf", ""))[:200] if st else "",
+            "game_active": bool(st.get("game_active")) if st else False, "switches_error": sw_err, "features": feats}
+
+
+# ---- the service ---------------------------------------------------------------------------------
+
+class Control(dbus.service.Object):
+    """The bus-facing parts (uid lookup, unit check, polkit) are methods so a test can replace them."""
+
+    def __init__(self, bus):
+        super().__init__(bus, PATH)
+        self.bus = bus
+        self.last = time.monotonic()
+        self.pending = {}                 # uid -> authorisation requests waiting
+        self.stored_at = {}               # uid -> time.monotonic() of its last stored change
+
+    # -- who is calling
+    def caller_uid(self, sender):
+        try:
+            uid = int(self.bus.get_unix_user(sender))
+        except (dbus.DBusException, ValueError, TypeError):
+            raise Refused("cannot tell who is calling")
+        if uid == 0:
+            raise Refused("not available to the root user")
+        if not self.unit_enabled(uid):
+            raise Refused("norn@%d.service is not enabled" % uid)
+        return uid
+
+    def unit_enabled(self, uid):
+        try:
+            mgr = dbus.Interface(self.bus.get_object("org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                                                     introspect=False), "org.freedesktop.systemd1.Manager")
+            return str(mgr.GetUnitFileState("norn@%d.service" % uid, timeout=3)) in ("enabled", "enabled-runtime")
+        except dbus.DBusException:
+            return False
+
+    # -- polkit, asynchronous: done(True) only when polkit said yes. The request carries a cancellation id; it is
+    #    cancelled when it times out and when the caller leaves the bus.
+    def authorize(self, sender, done):
+        cid = "norn-%s" % secrets.token_hex(8)
+        state = {"over": False, "watch": None, "auth": None}
+
+        def cancel():
+            try:
+                state["auth"].CancelCheckAuthorization(cid, reply_handler=lambda: None,
+                                                       error_handler=lambda e: None, timeout=5)
+            except Exception as e:
+                log("cannot cancel the authorisation: %r" % (e,))
+
+        def finish(allowed, cancelled=False):
+            if state["over"]:
+                return
+            state["over"] = True
+            if state["watch"] is not None:
+                state["watch"].cancel()
+            if cancelled:
+                cancel()
+            done(allowed)
+
+        def on_error(e):
+            log("polkit error: %s" % e)
+            finish(False, cancelled=getattr(e, "get_dbus_name", lambda: "")() == "org.freedesktop.DBus.Error.NoReply")
+
+        def on_owner(owner):
+            if not owner:
+                finish(False, cancelled=True)
+
+        try:
+            subject = dbus.Struct(("system-bus-name", dbus.Dictionary({"name": dbus.String(sender, variant_level=1)},
+                                                                      signature="sv")), signature="sa{sv}")
+            state["auth"] = auth = dbus.Interface(self.bus.get_object(
+                "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", introspect=False),
+                "org.freedesktop.PolicyKit1.Authority")
+            state["watch"] = self.bus.watch_name_owner(sender, on_owner)
+            auth.CheckAuthorization(subject, ACTION, dbus.Dictionary({}, signature="ss"), dbus.UInt32(1), cid,
+                                    reply_handler=lambda r: finish(bool(r[0])), error_handler=on_error,
+                                    timeout=POLKIT_TIMEOUT)
+        except Exception as e:             # any failure to even ask is a denial
+            log("polkit not asked: %r" % (e,))
+            finish(False)
+
+    # -- methods
+    @dbus.service.method(NAME, in_signature="", out_signature="s", sender_keyword="sender")
+    def GetStatus(self, sender=None):
+        self.last = time.monotonic()
+        return json.dumps(build_status(self.caller_uid(sender)), sort_keys=True)
+
+    @dbus.service.method(NAME, in_signature="sb", out_signature="", sender_keyword="sender",
+                         async_callbacks=("ok", "err"))
+    def SetFeature(self, feature, on, sender=None, ok=None, err=None):
+        self.last = time.monotonic()
+        try:
+            if not isinstance(feature, dbus.String) or not isinstance(on, dbus.Boolean) or str(feature) not in FEATURES:
+                raise BadArgument("feature must be core_split, cache_split or pause, and on a boolean")
+            uid = self.caller_uid(sender)
+            if self.pending.get(uid) or sum(self.pending.values()) >= MAX_PENDING:
+                raise Busy("an authorisation is already waiting")
+            if time.monotonic() - self.stored_at.get(uid, -MIN_GAP) < MIN_GAP \
+                    and read_switches(uid)[0].get(FEATURES[str(feature)]) is not bool(on):
+                raise TryAgain("a change was just stored; try again in a second")
+        except dbus.DBusException as e:
+            err(e)
+            return
+        key, want = FEATURES[str(feature)], bool(on)
+        self.pending[uid] = self.pending.get(uid, 0) + 1
+
+        def done(allowed):
+            self.last = time.monotonic()
+            self.pending[uid] -= 1
+            if not self.pending[uid]:
+                del self.pending[uid]
+            if not allowed:
+                err(Denied("not authorised"))
+                return
+            try:
+                if read_switches(uid)[0].get(key) is want:
+                    ok()                      # already stored: nothing to write
+                    return
+                self.stored_at[uid] = time.monotonic()
+                write_switch(uid, key, want)
+            except OSError as e:
+                log("cannot store the switch for %d: %s" % (uid, e))
+                err(ControlError("cannot store the switch"))
+                return
+            log("uid %d: %s %s" % (uid, key, "on" if want else "off"))
+            ok()
+
+        self.authorize(sender, done)
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    loop = GLib.MainLoop()
+    bus = dbus.SystemBus()
+    try:
+        name = dbus.service.BusName(NAME, bus, do_not_queue=True)      # noqa: F841 (kept alive)
+    except dbus.DBusException as e:
+        log("cannot own %s: %s" % (NAME, e))
+        return 1
+    remove_stale_temp_files()
+    ctl = Control(bus)
+
+    def idle():
+        if not bus.get_is_connected() or (not ctl.pending and time.monotonic() - ctl.last > IDLE_EXIT):
+            loop.quit()
+            return False
+        return True
+
+    GLib.timeout_add_seconds(1, idle)
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

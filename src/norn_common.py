@@ -669,6 +669,13 @@ class Collector:
             self.bus = None
             return None, set(), 0
 
+    def active_games(self):
+        """Names of the games that are really running now (the window's tooltip); much cheaper than collect()."""
+        procs = self.scan()
+        launchers = load_launchers()
+        return sorted({self.names.name(appid(p)) for pid, p in procs.items()
+                       if is_reaper(p) and tree_active(procs, pid, *launchers)})
+
     def collect(self):
         d = {}
         comps, cstat = load()

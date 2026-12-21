@@ -46,6 +46,9 @@ class Base(unittest.TestCase):
         self.gaming = self.usercg + "/gaming.slice"
         self.signal = "%s/run/%s/norn/game-active" % (t, UID)
         self.conf = t + "/norn.conf"
+        self.swdir = t + "/sw"
+        os.makedirs(self.swdir)
+        os.chmod(self.swdir, 0o755)
         write(t + "/meminfo", "MemTotal:       %d kB\n" % (32 * GB // 1024))
         self.parents = [self.cg + "/user.slice", self.user, self.usercg]
         for p in self.parents:
@@ -83,7 +86,7 @@ class Base(unittest.TestCase):
         t = self.tmp.name
         e = dict(os.environ, CG=self.cg, MEMINFO=t + "/meminfo", STATE_DIR=t + "/state", PROC=t + "/proc",
                  RUN_USER=t + "/run", CONF=self.conf, CONF_OWNER=str(os.getuid()), SYS=t + "/sys",
-                 RESCTRL=t + "/resctrl", RESCTRL_FAKE="1", TICK="0.1", SYSTEMCTL="true")
+                 RESCTRL=t + "/resctrl", RESCTRL_FAKE="1", TICK="0.1", SYSTEMCTL="true", SWITCH_DIR=self.swdir)
         for k in ("GAMER_UID", "ONCE"):
             e.pop(k, None)
         e.update(kw)
