@@ -166,6 +166,13 @@ class HelperTest(Base):
         self.run_helper()
         self.assertEqual(read(self.usercg + "/memory.low"), str(24 * GB))     # 32 - 8 reserve
 
+    def test_the_reserve_is_a_quarter_of_ram_on_small_machines_and_8_gib_from_32(self):
+        for total, used, want in ((8, 7, 6), (16, 15, 12), (24, 23, 18), (32, 30, 24), (64, 60, 56)):
+            write(self.tmp.name + "/meminfo", "MemTotal:       %d kB\n" % (total * GB // 1024))
+            self.with_gaming(mem=used * GB)
+            self.run_helper()
+            self.assertEqual(read(self.usercg + "/memory.low"), str(want * GB), "%d GB" % total)
+
     def test_guests_are_protected_and_shrink_the_cap(self):
         self.with_gaming(mem=30 * GB)
         self.add_guest("qemu.slice", 6 * GB)

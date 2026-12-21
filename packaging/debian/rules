@@ -53,5 +53,8 @@ override_dh_fixperms:
 	dh_fixperms
 	chmod 644 $(LIBEXEC)/norn_*.py
 
+# dh_python3 rewrites "#!/usr/bin/python3 -I" to plain python3; the two root programs must keep -I (isolated mode: no
+# PYTHONPATH, no user site, no current directory on the path)
 override_dh_python3:
 	dh_python3 /usr/libexec/norn
+	sed -i '1s|.*|#!/usr/bin/python3 -I|' $(LIBEXEC)/norn $(LIBEXEC)/norn-control

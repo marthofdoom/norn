@@ -464,13 +464,35 @@ class Sys:
             return None
 
 
+def probe_object():
+    """An open file descriptor that this process owns, holding one page of data."""
+    if hasattr(os, "memfd_create"):
+        try:
+            fd = os.memfd_create("norn-probe")
+            os.write(fd, b"\0" * PAGE)
+            return fd
+        except OSError:
+            pass
+    import tempfile
+    d = cache_dir()
+    ensure_dir(d)
+    fd, path = tempfile.mkstemp(prefix="probe", dir=d)
+    try:
+        os.write(fd, b"\0" * PAGE)
+        return fd
+    finally:
+        os.unlink(path)
+
+
 def cachestat_probe(sysobj=None):
     """"" when cachestat() works here, else why not (the feature is then switched off)."""
     s = sysobj or Sys()
+    # the kernel refuses cachestat() on a file the caller neither owns nor can write, so this program's own file (root-owned
+    # in the .deb) proves nothing: probe an object of ours, a page of an anonymous memory file (else a temp file we own)
     try:
-        fd = os.open(os.path.realpath(__file__), os.O_RDONLY)
+        fd = probe_object()
     except OSError as e:
-        return "cannot open a test file: %s" % e
+        return "cannot make a test file: %s" % e
     try:
         s.cachestat(fd, 0, 0)
         return ""

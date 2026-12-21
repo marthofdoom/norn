@@ -3,6 +3,7 @@ set -e
 # removal undoes what "norn-setup USER" did; never on upgrade, failed-upgrade or deconfigure (another package being replaced)
 case "$1" in
     remove)
+        echo "norn: if a user part is still set up, run 'norn-setup --user --undo' as that user now (the package cannot reach home directories; the command goes away with it)"
         if command -v norn-setup >/dev/null; then norn-setup --undo || true; fi
         if [ -d /run/systemd/system ]; then systemctl stop norn-control.service 2>/dev/null || true; fi ;;
 esac

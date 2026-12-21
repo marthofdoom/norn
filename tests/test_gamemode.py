@@ -305,6 +305,44 @@ class CoreSplitTest(GameBase):
         out = self.stop(pr)
         self.assertEqual(out.count("system.slice has no cpuset.cpus"), 1)
 
+    def controllers(self):
+        paths = [self.cg, self.cg + "/user.slice", self.user, self.usercg]
+        for q in paths:
+            write(q + "/cgroup.subtree_control", "memory pids\n")
+        return paths
+
+    def test_the_cpuset_controller_is_enabled_in_the_root_and_the_users_parents(self):
+        paths = self.controllers()
+        self.write_conf(CONF_ON)
+        self.set_game(True)
+        self.run_helper()
+        for q in paths:
+            self.assertEqual(read(q + "/cgroup.subtree_control"), "+cpuset", q)
+
+    def test_nothing_is_enabled_when_the_core_split_is_off_or_no_game_runs(self):
+        paths = self.controllers()
+        self.write_conf("CORE_SPLIT=off\n")
+        self.set_game(True)
+        self.run_helper()
+        self.write_conf(CONF_ON)
+        self.set_game(False)
+        self.run_helper()
+        for q in paths:
+            self.assertNotIn("cpuset", read(q + "/cgroup.subtree_control"), q)
+
+    def test_a_missing_cpuset_controller_is_named_in_the_status(self):
+        self.controllers()
+        self.write_conf(CONF_ON)
+        for s in self.SLICES:
+            os.unlink("%s/%s/cpuset.cpus" % (self.cg, s))
+        for s in ("app.slice", "background.slice"):
+            os.unlink("%s/%s/cpuset.cpus" % (self.usercg, s))
+        self.set_game(True)
+        self.run_helper()
+        core = json.loads(read("%s/state/%s.status" % (self.tmp.name, UID)))["features"]["core_split"]
+        self.assertFalse(core["applied"])
+        self.assertEqual(core["reason"], "cpuset controller not enabled")
+
     def test_auto_needs_six_cores_in_one_l3(self):
         self.write_conf(CONF_ON)
         self.set_game(True)

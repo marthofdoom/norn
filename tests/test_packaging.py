@@ -65,6 +65,7 @@ class Debian(unittest.TestCase):
         self.assertLess(post.index("daemon-reload"), post.index("try-restart"))
         self.assertIn("systemctl --user restart norn-watch", post)
         self.assertIn("daemon-reload", read("packaging/debian/norn.postrm"))
+        self.assertIn("norn-setup --user --undo", read("packaging/debian/norn.prerm"))
         self.assertIn("install.sh", read("packaging/debian/norn.postrm"))
 
     def test_maintainer_email_is_the_noreply_address(self):
@@ -109,6 +110,41 @@ class Validators(unittest.TestCase):
             r = subprocess.run(["desktop-file-validate", os.path.join(R, f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f + r.stdout + r.stderr)
             self.assertEqual(r.stdout.strip(), "", f)
+
+
+@unittest.skipUnless(os.environ.get("NORN_DEB"), "set NORN_DEB to a built package (packaging/build-deb.sh does)")
+class BuiltDeb(unittest.TestCase):
+    """The built package against the tree: the root programs keep -I, every program is the tree's file but for its first line."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls.tmp = tempfile.TemporaryDirectory()
+        subprocess.run(["dpkg-deb", "-x", os.environ["NORN_DEB"], cls.tmp.name], check=True)
+        cls.lib = cls.tmp.name + "/usr/libexec/norn"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def first(self, name):
+        with open(os.path.join(self.lib, name)) as f:
+            return f.readline().strip()
+
+    def test_the_root_programs_keep_the_isolated_flag(self):
+        for n in ("norn", "norn-control"):
+            self.assertEqual(self.first(n), "#!/usr/bin/python3 -I", n)
+        for n in ("norn-gui.py", "norn-watch.py"):
+            self.assertRegex(self.first(n), r"^#! ?/usr/bin/python3$", n)
+
+    def test_every_program_is_the_trees_file_but_for_the_first_line(self):
+        pairs = [("root/norn", "norn"), ("root/norn-control", "norn-control")] + \
+                [("src/" + f, f) for f in os.listdir(os.path.join(R, "src")) if f.endswith(".py")]
+        for src, name in pairs:
+            with open(os.path.join(R, src)) as a, open(os.path.join(self.lib, name)) as b:
+                self.assertEqual(a.read().split("\n", 1)[1], b.read().split("\n", 1)[1], name)
+        self.assertEqual(sorted(os.listdir(self.lib)), sorted(n for _s, n in pairs) + ["__pycache__"] if
+                         os.path.isdir(self.lib + "/__pycache__") else sorted(n for _s, n in pairs))
 
 
 if __name__ == "__main__":

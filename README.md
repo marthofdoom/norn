@@ -16,7 +16,8 @@ In Norse myth the Norns decide what each being is given. This one decides which 
 
 - A small root service protects the memory that Steam, its games and your desktop session are using,
   so other programs are swapped out first. If you run virtual machines or containers under Proxmox,
-  their memory is protected too. Without Proxmox this part does nothing.
+  their memory is protected too. Without Proxmox this part does nothing. The part kept unprotected for the rest of the system
+  is 8 GiB, or a quarter of RAM when that is less (so a machine with 8 GB still protects 6 GB; 32 GB and above are unchanged).
 - The protected memory includes Steam's page cache (file data it has read), not just program memory.
 - While a Steam game runs, the same service raises the CPU weight of your user's groups. Guests get CPU
   weight 300 (default 100). On kernels with the `dmem` controller it also protects video memory.
@@ -87,6 +88,8 @@ runs the root undo; purging also removes `/etc/norn.conf` and the `/var/lib/norn
 format. Run `norn-setup --user --undo` before removing the package (a package cannot clean your home directory). Your
 companion list and other settings in `~/.config/norn` are always kept.
 
+`norn-setup --game-mode` edits `/etc/norn.conf`, which is a conffile: a later upgrade of the package that changes the shipped file makes `apt` ask whether to keep your version (keep it, and look at the new shipped file in `/usr/share/norn/norn.conf` for new keys); an upgrade that does not change it asks nothing.
+
 Upgrading the package restarts the root services that were running (`norn@UID`, the switches service) after reloading the
 units. A watcher already running in your session keeps the old code until you run `systemctl --user restart norn-watch` or log
 in again: a package never restarts user services by itself.
@@ -108,7 +111,9 @@ sudo norn-setup YOURNAME && norn-setup --user
 
 ### Flatpak
 
-`io.github.marthofdoom.norn` (build: `flatpak-builder` with `packaging/flatpak/io.github.marthofdoom.norn.yml`, KDE runtime
+`io.github.marthofdoom.norn` (build: `flatpak-builder --default-branch=stable --repo=repo build packaging/flatpak/io.github.marthofdoom.norn.yml`, then
+`flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo repo norn.flatpak io.github.marthofdoom.norn stable`, so the
+bundle names the `stable` branch and where to fetch the runtime; KDE runtime
 6.11 and `com.riverbankcomputing.PyQt.BaseApp` 6.11) is **only the window and the tray icon**. It asks for no filesystem or host access of its own
 (the KDE runtime adds a read-only view of `kdeglobals` and talks to `org.kde.KGlobalSettings`, `org.kde.kconfig.notify` and
 `com.canonical.AppMenu.Registrar`) and cannot watch games: that needs the background part from the .deb or `install.sh`. Without it the window says so. With it,
@@ -182,7 +187,7 @@ carries the installer's mark.
 Every change is recorded in `/run/norn/<uid>.state` before it is made and put back by one restore path: when the
 game ends, on stop, when the service starts (after a crash) and in `ExecStopPost` (`norn --reset`). Frozen units are
 thawed first, whatever else fails; `--reset` also thaws every unit listed in `PAUSE`. A `cpuset.cpus` group that held the background list with no record of Norn (state lost) is cleared at start and by `--reset`; a group whose original was empty is restored with an empty line, or with the full online CPU list where the kernel refuses that. A `cpuset.cpus` value is
-restored only if it still holds what Norn wrote. Groups without a `cpuset.cpus` file (the cpuset controller is not enabled there) are logged once and left alone. To undo everything by hand: set the features to `off` (and remove `/var/lib/norn/<uid>.switches`), or remove
+restored only if it still holds what Norn wrote. While a game runs with `CORE_SPLIT` on, the helper enables the `cpuset` controller (`+cpuset` in `cgroup.subtree_control` of the root group, `user.slice`, `user-UID.slice` and `user@UID.service`), because stock systemd does not. It does not turn it off again at the end: disabling fails while any child group uses it, systemd manages the file itself, and an enabled controller with no limits costs nothing. Groups that still have no `cpuset.cpus` file are logged once and left alone, and the window says "cpuset controller not enabled" as the reason. To undo everything by hand: set the features to `off` (and remove `/var/lib/norn/<uid>.switches`), or remove
 `/etc/norn.conf`; the helper puts everything back within a few seconds, or run `sudo /usr/local/sbin/norn --reset <uid>`.
 
 After upgrading the root part, run `./install.sh --user` too: the CPU weight now follows the watcher's

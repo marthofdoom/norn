@@ -1098,6 +1098,25 @@ class Manager(Base):
         self.assertEqual(self.children, [])
         self.assertEqual(len([x for x in self.out if "would learn" in x]), 1)
 
+    def test_probe_does_not_depend_on_who_owns_the_module_file(self):
+        # the kernel refuses cachestat() on a file the caller neither owns nor can write (the module is root-owned in the .deb)
+        import errno
+
+        class Strict(FakeSys):
+            def cachestat(self, fd, off, length):
+                st = os.fstat(fd)
+                if st.st_uid != os.getuid() and not os.access("/proc/self/fd/%d" % fd, os.W_OK):
+                    raise OSError(errno.EPERM, "not permitted")
+                return 0
+        if os.getuid() == 0:
+            self.skipTest("root owns everything")
+        old = nc.__dict__["__file__"]
+        nc.__file__ = "/etc/os-release"                                  # root-owned and not writable by us
+        try:
+            self.assertEqual(nc.cachestat_probe(Strict(self.tmp.name)), "")
+        finally:
+            nc.__file__ = old
+
     def test_probe_errors_become_reasons(self):
         s = FakeSys(self.tmp.name)
         self.assertEqual(nc.cachestat_probe(s) == "" or nc.cachestat_probe(s) == "", True)

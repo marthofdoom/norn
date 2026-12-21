@@ -20,4 +20,6 @@ epoch=${SOURCE_DATE_EPOCH:-$(date -u -d "$(sed -n 's/^ -- .*>  //p' "$here/debia
 cp -r "$here/debian" "$work/norn-$ver/debian"
 (cd "$work/norn-$ver" && dpkg-buildpackage -us -uc)
 cp "$work"/norn_* "$out"/
+# the built package must also pass the content checks (shebangs of the root programs, no file outside the layout)
+(cd "$src/tests" && NORN_DEB="$out/norn_${ver}-1_all.deb" python3 -m unittest test_packaging.BuiltDeb)
 echo "built in $out (work directory $work left in place)"

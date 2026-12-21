@@ -68,7 +68,15 @@ try:
     STATUS_REFRESH = float(E.get("STATUS_REFRESH", "30"))
 except ValueError:
     STATUS_REFRESH = 30.0
-RESERVE = 8 << 30          # always leave this much unprotected for the rest of the system
+RESERVE = 8 << 30          # the most that is left unprotected for the rest of the system (a quarter of RAM on small machines)
+
+
+def reserve(total):
+    """What the memory protection leaves out: 8 GiB, but at most a quarter of RAM, so a machine with 8 GB or less still protects
+    something (with a flat 8 GiB it protected nothing). Unchanged at 32 GB and above."""
+    return min(RESERVE, total // 4)
+
+
 SIGNAL_MAX_AGE, SIGNAL_MAX_FUTURE = 15, 5
 MIN_OUTSIDE = 4            # a core split must leave at least this many CPUs for games
 GROUPS = ("norn-game", "norn-background")
@@ -97,6 +105,7 @@ S = {}                      # persistent state, see load_state
 l3_failed = False           # an L3 attempt failed during this game; not retried until the next one
 R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "status_at": 0.0, "plan": None,
      "l3_retry": False,     # a teardown after a settings change failed: retried every pass before the split is rebuilt
+     "cpuset_off": False,   # the last core split pass found groups without cpuset.cpus (the controller could not be enabled)
      "ad": None}            # the adaptive L3 split of this game, see adapt_setup
 
 
@@ -545,15 +554,29 @@ def reset_cpuset(f, orig):
     return False
 
 
+def enable_cpuset():
+    """Stock distributions do not enable the cpuset controller (systemd only enables what units ask for), so a group has no
+    cpuset.cpus. Enable it, only while the core split is wanted and a game runs, in the root group and the user's three
+    parents (root > user.slice > user-UID.slice > user@UID.service), the way +dmem is. It is NOT turned off again at the
+    end: disabling fails while any child group uses the controller, systemd manages the file itself, and an enabled
+    controller with no limits set costs nothing."""
+    for p in [CG] + PARENTS:
+        if "cpuset" not in (rd(p + "/cgroup.subtree_control") or "").split():
+            put(p + "/cgroup.subtree_control", "+cpuset")
+
+
 def core_split_apply(cpus, guests):
     """Guests (qemu.slice, lxc) are moved only when SPLIT_GUESTS is on."""
     want = fmt_cpulist(cpus)
+    R["cpuset_off"] = False
+    enable_cpuset()
     for d in split_dirs(guests):
         if not isdir_nolink(d):
             continue
         f = d + "/cpuset.cpus"
         cur = rd(f)
         if cur is None:
+            R["cpuset_off"] = True
             log_once("%s has no cpuset.cpus (cpuset controller not enabled there); left alone" % d)
             continue
         if f in S["cpuset"] or parse_cpulist(cur) == cpus:
@@ -1033,7 +1056,8 @@ def build_status(conf, active):
     core = {"configured": conf["core_split"], "supported": cpus is not None, "applied": bool(S["cpuset"]),
             "reason": "" if cpus is not None else core_why, "switch": seen("CORE_SPLIT")}
     if cpus is not None and conf["core_split"] and not core["applied"]:
-        core["reason"] = "no game running" if not active else "nothing to move"
+        core["reason"] = ("no game running" if not active else
+                          "cpuset controller not enabled" if R["cpuset_off"] else "nothing to move")
     cache = {"configured": conf["cache_split"], "supported": cache_ok, "applied": bool(S["l3"].get("active")) and not R["l3_retry"],
              "reason": "" if cache_ok else cache_why, "switch": seen("CACHE_SPLIT")}
     if cache_ok and conf["cache_split"] and not cache["applied"]:
@@ -1162,7 +1186,7 @@ def tick(total):
     active = game_active()
     if os.path.isdir(GAMING):
         want = num(GAMING + "/memory.current") + num(CG_USERCG + "/session.slice/memory.current")
-        want = min(want, max(total - guests - RESERVE, 0))
+        want = min(want, max(total - guests - reserve(total), 0))
         weight = 1000 if active else 100      # outrank guests and system services only while a game runs
         for p in PARENTS:
             put(p + "/memory.low", want)
