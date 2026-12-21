@@ -1,5 +1,6 @@
 #!/bin/bash
-# sudo ./install.sh              root part: helper service, sysctl file, gamemode GPU file
+# sudo ./install.sh              root part: helper service, sysctl file, gamemode GPU file, /etc/norn.conf (all off)
+# sudo ./install.sh --game-mode  as above, and /etc/norn.conf with CORE_SPLIT and CACHE_SPLIT on (marked file only)
 # ./install.sh --user            per-user part (no sudo): app, watcher service, slice drop-ins, desktop entry
 # sudo ./install.sh uninstall    remove the root part
 # ./install.sh --user uninstall  remove the per-user part
@@ -13,6 +14,7 @@ cd "$(dirname "$(readlink -f "$0")")" || exit 1
 RP=${ROOT_PREFIX:-}
 PROC_SWAPS=${PROC_SWAPS:-/proc/swaps}
 DRM_DIR=${DRM_DIR:-/sys/class/drm}
+GAME_MODE=     # set by --game-mode
 FAILED=()      # steps that failed
 SKIPPED=()     # files left alone because we did not write them
 warn() { echo "warning: $*" >&2; }
@@ -82,10 +84,36 @@ finish() {   # finish MESSAGE-ON-SUCCESS
     note "$1"; exit 0
 }
 
+# install_conf DEST: /etc/norn.conf. A plain install writes the all-off file only when none exists and never changes
+# an existing one. --game-mode writes the CORE_SPLIT/CACHE_SPLIT on version, and replaces only a marked file.
+install_conf() {
+    local dest=$1 tmp
+    if [ -n "$GAME_MODE" ]; then
+        if [ -e "$dest" ] && ! grep -qs "$MARK" "$dest"; then
+            warn "$dest exists and was not written by this installer; game mode settings not written"
+            SKIPPED+=("$dest"); return 1
+        fi
+        tmp=$(mktemp) || { fail "mktemp"; return 1; }
+        local src=root/norn.conf k
+        [ -e "$dest" ] && src=$dest      # a marked file: change only these two keys, keep every other line
+        cp "$src" "$tmp" || { fail "install $dest"; rm -f "$tmp"; return 1; }
+        [ -n "$(tail -c1 "$tmp")" ] && echo >> "$tmp"      # a last line without a newline
+        for k in CORE_SPLIT CACHE_SPLIT; do
+            if grep -q "^$k=" "$tmp"; then sed -i "s/^$k=.*/$k=on/" "$tmp"; else echo "$k=on" >> "$tmp"; fi
+        done
+        install -D -m 644 "$tmp" "$dest" && note "installed $dest with game mode on" || fail "install $dest"
+        rm -f "$tmp"
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+        note "kept existing $dest"
+    else
+        put_file root/norn.conf "$dest" 644
+    fi
+}
+
 root_install() {
     need_sudo_uid
     local sbin=$RP/usr/local/sbin etc=$RP/etc card tmp helper_ok=0 unit_ok=0
-    check_deps "command -v pgrep|procps|procps-ng|procps-ng" "command -v gamemoded|gamemode|gamemode|gamemode" \
+    check_deps "command -v python3|python3|python|python3" "command -v gamemoded|gamemode|gamemode|gamemode" \
         || warn "continuing; install the packages above"
     put_file root/norn "$sbin/$APP_ID" 755 && helper_ok=1
     put_file "root/$APP_ID@.service" "$etc/systemd/system/$APP_ID@.service" 644 && unit_ok=1
@@ -106,6 +134,7 @@ root_install() {
         fi
         rm -f "$tmp"
     fi
+    install_conf "$etc/norn.conf"
     if [ $helper_ok = 1 ] && [ $unit_ok = 1 ]; then
         run "daemon-reload" systemctl daemon-reload \
             && run "enable $APP_ID@$SUDO_UID" systemctl enable "$APP_ID@$SUDO_UID.service" \
@@ -129,6 +158,7 @@ root_uninstall() {
     remove_file "$etc/systemd/system/$APP_ID@.service"
     remove_file "$etc/sysctl.d/90-$APP_ID.conf"
     remove_file "$etc/gamemode.ini"
+    remove_file "$etc/norn.conf"
     run "daemon-reload" systemctl daemon-reload
     finish "$APP_NAME: removed. Swap and reclaim settings revert at the next boot."
 }
@@ -182,5 +212,5 @@ user_uninstall() {
 if [ "${1:-}" = --user ]; then
     case "${2:-}" in "") user_install;; uninstall) user_uninstall;; *) die "unknown argument: $2";; esac
 else
-    case "${1:-}" in "") root_install;; uninstall) root_uninstall;; *) die "unknown argument: $1";; esac
+    case "${1:-}" in "") root_install;; --game-mode) GAME_MODE=1; root_install;; uninstall) root_uninstall;; *) die "unknown argument: $1";; esac
 fi

@@ -32,6 +32,28 @@ def fake_procs():
     return out
 
 
+FAKE_HEALTH = [
+    ("rebar", "Resizable BAR", "OK", "The CPU can address all 16.0 GiB of video memory.", ""),
+    ("vrr", "Variable refresh rate", "Attention", "VRR is off (never).", "Set Adaptive Sync to Automatic in the display settings."),
+    ("services", "Norn services and memory protection", "OK", "norn@1234.service: running; norn-watch.service: running; memory protection in force.", ""),
+    ("gamemode", "GameMode", "Attention", "gamemoded is installed but you are not in the gamemode group.", "Add yourself to the gamemode group and log in again."),
+    ("ntsync", "NT synchronisation (/dev/ntsync)", "Attention", "/dev/ntsync does not exist.", "Needs kernel 6.14 or newer with the ntsync module loaded."),
+    ("map_count", "vm.max_map_count", "OK", "It is 1048576.", ""),
+    ("swap", "zram or swap", "OK", "Swap in use: /dev/zram0.", ""),
+    ("l3", "L3 cache allocation support", "Not available", "The CPU does not report cat_l3.", "The cache split of game mode cannot be used."),
+    ("conf", "Game mode settings (/etc/norn.conf)", "Info", "Core split on, cache split off, 0 paused unit(s).", ""),
+    ("game", "Game mode active now", "Info", "No game is active.", ""),
+    ("boost", "CPU boost", "Info", "Boost is off.", ""),
+    ("governor", "CPU governor", "Info", "performance", ""),
+    ("sched", "Disk schedulers", "Info", "nvme0n1: none, sda: mq-deadline", ""),
+]
+
+
+class FakeHealth:
+    def collect(self):
+        return [dict(id=i, item=n, status=s, found=f, todo=t, marked=False) for i, n, s, f, t in FAKE_HEALTH]
+
+
 class FakeCollector:
     def collect(self):
         d = dict(FAKE)
@@ -57,9 +79,19 @@ def main():
         "gui", os.path.join(_path.ROOT, "src", "norn-gui.py"))
     gui = __import__("importlib").util.module_from_spec(mod)
     mod.loader.exec_module(gui)
-    w = gui.Win(FakeCollector())
+    os.environ["NORN_HEALTH"] = os.path.join(cfg, "health.json")
+    w = gui.Win(FakeCollector(), FakeHealth())
+    w.resize(1100, 700)
     w.show()
     pump()
+    assert w.health.topLevelItemCount() == len(FAKE_HEALTH)
+    w.centralWidget().setCurrentIndex(1)
+    pump(100)
+    w.health.topLevelItem(4).setCheckState(4, Qt.CheckState.Checked)       # mark one row intentional
+    assert w.health.topLevelItem(4).text(1) == "OK (intentional)"
+    w.grab().save(os.path.join(shots, "health.png"))
+    w.health.topLevelItem(4).setCheckState(4, Qt.CheckState.Unchecked)
+    w.centralWidget().setCurrentIndex(0)
     assert w.list.topLevelItemCount() == 1 and w.active.topLevelItemCount() == 4
     assert w.list.topLevelItem(0).text(2) == "running"
     w.grab().save(os.path.join(shots, "main.png"))

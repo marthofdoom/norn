@@ -1,9 +1,13 @@
 """Shared bits for norn-watch and norn-gui: config, /proc scan, match rules, Steam library
 names, gamemode D-Bus and the status collector (no Qt here, so it can be tested without a display)."""
 # norn-managed-file
+import fnmatch
+import glob
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 import time
 
@@ -232,6 +236,110 @@ def descendants(procs, root):
     return out
 
 
+# ---- real game vs launcher ------------------------------------------------------------------
+
+LAUNCHERS = {"modorganizer.exe", "vortex.exe"}      # tool managers: a Steam tree holding one is not a game by itself
+IGNORE = {"services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "explorer.exe", "rpcss.exe",
+          "tabtip.exe", "conhost.exe", "wineboot.exe", "start.exe", "steam.exe", "iexplore.exe", "xalia.exe",
+          "usvfs_proxy_*.exe", "nxmhandler.exe", "qtwebengineprocess.exe", "crashhandler*.exe",
+          "crashreport*.exe", "crashpad_handler.exe", "bugsplat*.exe", "winedbg.exe", "werfault.exe",
+          "rundll32.exe", "cmd.exe", "msiexec.exe", "winemenubuilder.exe", "msedgewebview2.exe", "regedit.exe",
+          # modding tools: xEdit variants (with or without a version suffix, as in "SSEEdit 4.exe"), then the rest
+          "xedit*.exe", "tes3edit*.exe", "tes4edit*.exe", "tes5edit*.exe", "tes5vredit*.exe", "sseedit*.exe",
+          "fo3edit*.exe", "fnvedit*.exe", "fo4edit*.exe", "fo4vredit*.exe", "sf1edit*.exe", "zedit*.exe",
+          "dyndolod*.exe", "texgen*.exe", "xlodgen*.exe", "sselodgen*.exe", "loot.exe", "nemesis*.exe",
+          "pandora*.exe", "pgpatcher*.exe", "parallaxgen*.exe", "fnis*.exe", "generatefnisforusers.exe",
+          "bodyslide*.exe", "outfitstudio*.exe", "wrye bash*.exe", "wryebash*.exe", "synthesis*.exe",
+          "cathedral assets optimizer*.exe", "cathedralassetsoptimizer*.exe", "nifskope*.exe",
+          "creationkit*.exe"}
+TRUNC = 15      # Linux truncates comm to 15 characters
+
+
+def launchers_path():
+    return os.environ.get("NORN_LAUNCHERS") or os.path.expanduser("~/.config/%s/launchers.json" % APP_ID)
+
+
+def load_launchers(path=None):
+    """(launcher names, ignore patterns), lower case: the built-in lists plus {"launchers":[],"ignore":[]} from
+    the user's file. A missing or corrupt file just means the built-in lists."""
+    lau, ign = set(LAUNCHERS), set(IGNORE)
+    try:
+        with open(path or launchers_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        for key, dest in (("launchers", lau), ("ignore", ign)):
+            for x in data.get(key, []):
+                if isinstance(x, str) and x.strip():
+                    dest.add(base(x.strip()).lower())
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return lau, ign
+
+
+def _name_in(name, patterns):
+    """name matches one of the patterns (fnmatch). A name of exactly 15 characters may have been cut by the
+    kernel (comm), so it also matches a pattern whose fixed start it begins with, or that begins with it."""
+    for pat in patterns:
+        if fnmatch.fnmatchcase(name, pat):
+            return True
+        if len(name) == TRUNC and not name.endswith(".exe"):
+            lit = re.split(r"[*?\[]", pat, maxsplit=1)[0]
+            if lit and (lit.startswith(name) or (len(lit) >= 6 and name.startswith(lit))):
+                return True
+    return False
+
+
+def proc_names(p):
+    """Lower-case basenames a process goes by: exe, argv[0] (split on / and \\) and comm."""
+    out = set()
+    for n in (base(p.exe or ""), base(p.argv[0]) if p.argv else "", p.comm):
+        if n:
+            out.add(n.lower())
+    return out
+
+
+def is_launcher(p, launchers):
+    return any(_name_in(n, launchers) for n in proc_names(p))
+
+
+def is_game_exe(p, ignore):
+    """A Windows program that is neither plumbing nor a tool: some name ends in .exe and none is ignored."""
+    names = proc_names(p)
+    return any(n.endswith(".exe") for n in names) and not any(_name_in(n, ignore) for n in names)
+
+
+def game_pids(procs, root, launchers, ignore):
+    """The processes of a Steam tree that make it an active game: every process when no launcher is involved,
+    otherwise only the real game programs. A launcher named in the reaper's own arguments (a shortcut that starts
+    one) counts from the first tick, before any child exists."""
+    tree = [procs[x] for x in descendants(procs, root) if x in procs]
+    named = any(_name_in(base(a).lower(), launchers) for a in procs[root].argv) if root in procs else False
+    if not named and not any(is_launcher(p, launchers) for p in tree):
+        return [p.pid for p in tree]
+    return [p.pid for p in tree if is_game_exe(p, ignore | launchers)]
+
+
+def tree_active(procs, root, launchers, ignore):
+    """A Steam tree is an active game unless it holds a launcher; then only while a real .exe runs under it."""
+    return bool(game_pids(procs, root, launchers, ignore))
+
+
+def signal_path(run_dir=None):
+    d = run_dir or os.environ.get("XDG_RUNTIME_DIR")
+    return os.path.join(d, APP_ID, "game-active") if d else None
+
+
+def signal_fresh(path=None, now=None):
+    """The root helper's rule for the game-active file, for display: a regular file, not a symlink, modified
+    less than 15 s ago and not more than 5 s in the future."""
+    path = path or signal_path()
+    try:
+        st = os.lstat(path)
+    except (OSError, TypeError):
+        return False
+    age = (now if now is not None else time.time()) - st.st_mtime
+    return stat.S_ISREG(st.st_mode) and -5 <= age < 15
+
+
 def slug(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or "app"
 
@@ -339,12 +447,97 @@ def fallback_name(app):
     return ("Non-Steam game (AppId %s)" if is_non_steam(app) else "Steam game (AppId %s)") % app
 
 
+def parse_binary_vdf(data, max_depth=12):
+    """Parse Valve binary KeyValues (0x00 map, 0x01 string, 0x02 int32, 0x08 end) into nested dicts with
+    lower-case keys. Tolerant: truncation or an unknown type stops the parse and keeps what was read.
+    Every step consumes at least one byte and depth is capped, so garbage cannot loop."""
+    n = len(data)
+
+    def cstr(pos):
+        end = data.find(b"\0", pos)
+        if end < 0:
+            return None, n
+        return data[pos:end].decode("utf-8", "replace"), end + 1
+
+    def block(pos, depth):
+        out = {}
+        while pos < n:
+            t = data[pos]
+            pos += 1
+            if t == 8:
+                return out, pos, True
+            if t not in (0, 1, 2):
+                return out, n, False
+            key, pos = cstr(pos)
+            if key is None:
+                return out, n, False
+            key = key.lower()
+            if t == 0:
+                if depth >= max_depth:
+                    return out, n, False
+                out[key], pos, ok = block(pos, depth + 1)
+                if not ok:
+                    return out, n, False
+            elif t == 1:
+                val, pos = cstr(pos)
+                if val is None:
+                    return out, n, False
+                out[key] = val
+            else:
+                if pos + 4 > n:
+                    return out, n, False
+                out[key] = struct.unpack_from("<i", data, pos)[0]
+                pos += 4
+        return out, pos, False
+    return block(0, 0)[0]
+
+
+def shortcut_names(data):
+    """{unsigned appid: AppName} from the bytes of a shortcuts.vdf."""
+    out = {}
+
+    def walk(d):
+        if not isinstance(d, dict):
+            return
+        if isinstance(d.get("appid"), int) and isinstance(d.get("appname"), str) and d["appname"]:
+            out[d["appid"] & 0xFFFFFFFF] = d["appname"]
+        for v in d.values():
+            if isinstance(v, dict):
+                walk(v)
+    try:
+        walk(parse_binary_vdf(data))
+    except (struct.error, RecursionError, ValueError):
+        pass
+    return out
+
+
 class GameNames:
-    """AppId -> display name from appmanifest files in every library. Found names are cached."""
+    """AppId -> display name: appmanifest files in every library, then non-Steam shortcuts. Manifest names are
+    cached; shortcuts.vdf files are re-read only when their modification time changes."""
 
     def __init__(self, home=None):
         self.home = home
         self.names = {}
+        self.shortcuts = {}         # path -> (mtime_ns, size, {appid: name})
+
+    def shortcut_map(self):
+        out, seen = {}, set()
+        for root in steam_roots(self.home):
+            for path in sorted(glob.glob(os.path.join(glob.escape(root), "userdata", "*", "config", "shortcuts.vdf"))):
+                seen.add(path)
+                try:
+                    st = os.stat(path)
+                    key = (st.st_mtime_ns, st.st_size)
+                    if path not in self.shortcuts or self.shortcuts[path][:2] != key:
+                        with open(path, "rb") as f:
+                            self.shortcuts[path] = key + (shortcut_names(f.read()),)
+                except OSError:
+                    continue
+                for k, v in self.shortcuts[path][2].items():
+                    out.setdefault(k, v)
+        for gone in [p for p in self.shortcuts if p not in seen]:
+            del self.shortcuts[gone]
+        return out
 
     def name(self, app):
         if app in self.names:
@@ -359,6 +552,16 @@ class GameNames:
             if n:
                 self.names[app] = n
                 return n
+        try:
+            n = int(app)
+            if n >= 1 << 32:        # a 64-bit id carries the 32-bit one in its upper half
+                n >>= 32
+            if n >= 0:
+                got = self.shortcut_map().get(n)
+                if got:
+                    return got
+        except ValueError:
+            pass
         return fallback_name(app)
 
 
@@ -492,9 +695,10 @@ class Collector:
         cg = {pid: self.cgroup_of(pid) for pid in procs}
         enabled = [c for c in comps if c["enabled"]]
         roots = {}          # stage 1: games and companions
+        launchers = load_launchers()
         for pid, p in procs.items():
             if is_reaper(p):
-                roots[pid] = ("Game", self.names.name(appid(p)))
+                roots[pid] = ("Game" if tree_active(procs, pid, *launchers) else "Launcher", self.names.name(appid(p)))
             elif not is_protected(p):
                 for c in enabled:
                     if matches(c["match"], p):
@@ -548,7 +752,7 @@ class Collector:
             rows.append((name, root, src, "yes" if any(x in reg for x in pids) else "no", p.nice,
                          str(weight) if slice_row and weight is not None else "-",
                          text("/proc/%d/oom_score_adj" % root) or "-", sum(procs[x].rss for x in pids)))
-        order = {"Game": 0, "Companion": 1, "Steam": 2}
+        order = {"Game": 0, "Launcher": 1, "Companion": 2, "Steam": 3}
         rows.sort(key=lambda r: (order.get(r[2], 3), r[0].lower()))
         d["rows"] = rows
         return d

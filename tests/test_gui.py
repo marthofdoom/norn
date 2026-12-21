@@ -36,6 +36,14 @@ class Fake:
                 "svc_user": None, "slice_ram": None, "slice_vram": None, "protect": None, "running": set(), "rows": []}
 
 
+class FakeHealth:
+    def collect(self):
+        return [{"id": "ntsync", "item": "NT synchronisation", "status": "Attention", "found": "missing",
+                 "todo": "load it", "marked": False},
+                {"id": "gov", "item": "CPU governor", "status": "Info", "found": "performance", "todo": "",
+                 "marked": False}]
+
+
 def fake_scan(*specs):
     out = {}
     for i, (comm, exe) in enumerate(specs, 100):
@@ -53,13 +61,16 @@ class Gui(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("gui", os.path.join(_path.ROOT, "src", "norn-gui.py"))
         cls.gui = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.gui)
+        cls.gui.norn_health.Health = FakeHealth          # never read the real host from a test
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["NORN_CONFIG"] = self.tmp.name + "/c.json"
+        os.environ["NORN_HEALTH"] = self.tmp.name + "/health.json"
 
     def tearDown(self):
         del os.environ["NORN_CONFIG"]
+        del os.environ["NORN_HEALTH"]
         self.tmp.cleanup()
 
     def test_stale_result_is_dropped(self):
@@ -103,6 +114,23 @@ class Gui(unittest.TestCase):
         self.assertEqual(quits, [])
         pump(3500)
         self.assertEqual(quits, [1])
+
+    def test_health_tab_is_collected_once_at_start_and_on_demand(self):
+        w = self.gui.Win(Fake())
+        w.show()
+        pump(300)
+        self.assertEqual(w.health.topLevelItemCount(), 2)
+        att, info = w.health.topLevelItem(0), w.health.topLevelItem(1)
+        self.assertEqual(att.text(1), "Attention")
+        self.assertIsNotNone(att.data(4, self.gui.Qt.ItemDataRole.CheckStateRole))
+        self.assertIsNone(info.data(4, self.gui.Qt.ItemDataRole.CheckStateRole))      # Info rows have no checkbox
+        att.setCheckState(4, self.gui.Qt.CheckState.Checked)
+        self.assertEqual(att.text(1), "OK (intentional)")
+        with open(self.tmp.name + "/health.json") as f:
+            self.assertIn("ntsync", f.read())
+        att.setCheckState(4, self.gui.Qt.CheckState.Unchecked)
+        self.assertEqual(att.text(1), "Attention")
+        w.close()
 
     def test_hidden_window_does_not_refresh(self):
         w = self.gui.Win(Fake())

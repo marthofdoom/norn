@@ -7,12 +7,15 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,  # noqa: E402
-                             QLineEdit, QMainWindow, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+                             QLineEdit, QMainWindow, QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
 import norn_common as gp  # noqa: E402
+import norn_health  # noqa: E402
 
 REFRESH_MS = 2000
 ACTIVE_COLUMNS = ("Name", "PID", "Source", "GameMode", "Nice", "CPU weight", "OOM adj", "RAM")
+HEALTH_NOTE = "Read-only: nothing here changes a setting."
+HEALTH_COLUMNS = ("Item", "Status", "Found", "What to do", "Intentional")
 NOTE = ("Disabled or removed apps are unregistered from GameMode but stay in gaming.slice until they restart. "
         "Changes are picked up by the watcher within 3 seconds.")
 
@@ -34,6 +37,25 @@ class Worker(QObject):
         except Exception as e:
             d = {"error": repr(e)}
         self.ready.emit(generation, d)
+
+
+class HealthWorker(QObject):
+    """Collects the health rows in its own thread, on request only."""
+    request = pyqtSignal()
+    ready = pyqtSignal(object)
+
+    def __init__(self, health):
+        super().__init__()
+        self.health = health
+        self.request.connect(self.run)
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            rows = self.health.collect()
+        except Exception as e:
+            rows = [norn_health.row("error", "Health check", norn_health.NA, "Check failed: %r" % (e,))]
+        self.ready.emit(rows)
 
 
 class PickerDialog(QDialog):
@@ -91,7 +113,7 @@ class PickerDialog(QDialog):
 
 
 class Win(QMainWindow):
-    def __init__(self, collector=None):
+    def __init__(self, collector=None, health=None):
         super().__init__()
         self.setWindowTitle(gp.APP_NAME)
         self.resize(980, 700)
@@ -108,9 +130,20 @@ class Win(QMainWindow):
         self.worker.moveToThread(self.thread)
         self.worker.ready.connect(self.apply)
         self.thread.start()
+        self.hthread = QThread(self)
+        self.hworker = HealthWorker(health or norn_health.Health())
+        self.hworker.moveToThread(self.hthread)
+        self.hworker.ready.connect(self.apply_health)
+        self.hthread.start()
+        self.health_started = False
+        self.health_busy = False
+        self.health_rows = []
 
+        tabs = QTabWidget()
+        self.setCentralWidget(tabs)
         central = QWidget()
-        self.setCentralWidget(central)
+        tabs.addTab(central, "Games")
+        tabs.addTab(self.build_health(), "Health")
         box = QVBoxLayout(central)
         self.status = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(self.status)
@@ -150,6 +183,71 @@ class Win(QMainWindow):
         self.set_note()
         self.rebuild_comps()
 
+    def build_health(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        self.health_btn = QPushButton("Check again")
+        self.health_btn.clicked.connect(self.refresh_health)
+        self.health_label = QLabel(HEALTH_NOTE)
+        bar.addWidget(self.health_btn)
+        bar.addWidget(self.health_label, 1)
+        lay.addLayout(bar)
+        self.health = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True, uniformRowHeights=False)
+        self.health.setHeaderLabels(HEALTH_COLUMNS)
+        self.health.setWordWrap(True)
+        self.health.header().setStretchLastSection(False)
+        self.health.itemChanged.connect(self.on_health_item_changed)
+        lay.addWidget(self.health, 1)
+        return w
+
+    # ---- health tab: collected on demand and once at start, never on the 2 s timer ------------
+    def refresh_health(self):
+        if not self.health_busy:
+            self.health_busy = True
+            self.health_btn.setEnabled(False)
+            self.health_label.setText("Checking...")
+            self.hworker.request.emit()
+
+    @pyqtSlot(object)
+    def apply_health(self, rows):
+        self.health_busy = False
+        self.health_btn.setEnabled(True)
+        self.health_label.setText(HEALTH_NOTE)
+        self.health_rows = rows
+        self.health.blockSignals(True)
+        self.health.clear()
+        for r in rows:
+            it = QTreeWidgetItem([r["item"], r["status"], r["found"], r["todo"], ""])
+            it.setData(0, Qt.ItemDataRole.UserRole, r["id"])
+            if r["status"] in (norn_health.ATTENTION, norn_health.INTENTIONAL):
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(4, Qt.CheckState.Checked if r.get("marked") else Qt.CheckState.Unchecked)
+            self.health.addTopLevelItem(it)
+            for col in (2, 3):
+                it.setToolTip(col, it.text(col))
+        hdr = self.health.header()
+        for col, mode in enumerate((hdr.ResizeMode.ResizeToContents, hdr.ResizeMode.ResizeToContents,
+                                    hdr.ResizeMode.Stretch, hdr.ResizeMode.Stretch, hdr.ResizeMode.ResizeToContents)):
+            hdr.setSectionResizeMode(col, mode)
+        self.health.blockSignals(False)
+
+    def on_health_item_changed(self, it, col):
+        if col != 4:
+            return
+        ids = norn_health.load_intentional()
+        rid = it.data(0, Qt.ItemDataRole.UserRole)
+        marked = it.checkState(4) == Qt.CheckState.Checked
+        ids.add(rid) if marked else ids.discard(rid)
+        try:
+            norn_health.save_intentional(ids)
+        except OSError as e:
+            self.health_label.setText("Could not save: %s" % e)
+            return
+        self.health.blockSignals(True)
+        it.setText(1, norn_health.INTENTIONAL if marked else norn_health.ATTENTION)
+        self.health.blockSignals(False)
+
     @staticmethod
     def heading(t):
         lbl = QLabel(t)
@@ -161,6 +259,9 @@ class Win(QMainWindow):
     # ---- refresh: only while visible; collection runs off the UI thread -------------------
     def showEvent(self, ev):
         super().showEvent(ev)
+        if not self.health_started:
+            self.health_started = True
+            self.refresh_health()
         if not self.timer.isActive():
             self.refresh()
             self.timer.start()
@@ -177,13 +278,24 @@ class Win(QMainWindow):
             self.worker.ready.disconnect(self.apply)
         except TypeError:
             pass
+        try:
+            self.hworker.ready.disconnect(self.apply_health)
+        except TypeError:
+            pass
         self.thread.quit()
-        if not self.thread.wait(1500):
+        self.hthread.quit()
+        if not (self.thread.wait(1500) and self.hthread.wait(1500)):
             ev.ignore()
             self.hide()
-            self.thread.finished.connect(self.finish_close)
+            for t in (self.thread, self.hthread):
+                if not t.isFinished():
+                    t.finished.connect(self.maybe_finish_close)
             return
         super().closeEvent(ev)
+
+    def maybe_finish_close(self):
+        if self.thread.isFinished() and self.hthread.isFinished():
+            self.finish_close()
 
     def finish_close(self):
         self.close()

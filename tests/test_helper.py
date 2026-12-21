@@ -1,7 +1,8 @@
-"""Runs root/norn with ONCE=1 against a fake cgroup tree. Never touches real cgroups."""
+"""Runs root/norn against a fake cgroup tree (python3 -I, as the service does). Never touches real cgroups."""
 import os
-import stat
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -23,27 +24,51 @@ def read(path):
         return f.read().strip()
 
 
+def wait_for(fn, timeout=8):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if fn():
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.cg = self.tmp.name + "/cg"
+        t = self.tmp.name
+        self.cg = t + "/cg"
         self.user = "%s/user.slice/user-%s.slice" % (self.cg, UID)
         self.usercg = "%s/user@%s.service" % (self.user, UID)
         self.gaming = self.usercg + "/gaming.slice"
-        write(self.tmp.name + "/meminfo", "MemTotal:       %d kB\n" % (32 * GB // 1024))
-        self.pgrep = self.tmp.name + "/pgrep"
-        self.set_game(False)
+        self.signal = "%s/run/%s/norn/game-active" % (t, UID)
+        self.conf = t + "/norn.conf"
+        write(t + "/meminfo", "MemTotal:       %d kB\n" % (32 * GB // 1024))
         self.parents = [self.cg + "/user.slice", self.user, self.usercg]
         for p in self.parents:
             for f in ("memory.low", "cpu.weight", "cgroup.subtree_control"):
                 write(p + "/" + f, "0")
+        self.procs = []
 
     def tearDown(self):
+        for pr in self.procs:
+            if pr.poll() is None:
+                pr.kill()
+                pr.wait()
+            if pr.stdout:
+                pr.stdout.close()
         self.tmp.cleanup()
 
-    def set_game(self, running):
-        write(self.pgrep, "#!/bin/sh\nexit %d\n" % (0 if running else 1))
-        os.chmod(self.pgrep, os.stat(self.pgrep).st_mode | stat.S_IXUSR)
+    def set_game(self, running, age=0):
+        if running:
+            write(self.signal, "")
+            t = time.time() - age
+            os.utime(self.signal, (t, t))
+        elif os.path.lexists(self.signal):
+            os.unlink(self.signal)
 
     def with_gaming(self, mem=10 * GB, session=2 * GB):
         write(self.gaming + "/memory.current", str(mem))
@@ -55,23 +80,42 @@ class Base(unittest.TestCase):
         write("%s/%s/cpu.weight" % (self.cg, name), "100")
 
     def env(self, **kw):
-        e = dict(os.environ, CG=self.cg, MEMINFO=self.tmp.name + "/meminfo", PGREP=self.pgrep,
-                 STATE_DIR=self.tmp.name + "/state", PROC=self.tmp.name + "/proc")
-        e.pop("GAMER_UID", None)
-        e.pop("ONCE", None)
+        t = self.tmp.name
+        e = dict(os.environ, CG=self.cg, MEMINFO=t + "/meminfo", STATE_DIR=t + "/state", PROC=t + "/proc",
+                 RUN_USER=t + "/run", CONF=self.conf, CONF_OWNER=str(os.getuid()), SYS=t + "/sys",
+                 RESCTRL=t + "/resctrl", RESCTRL_FAKE="1", TICK="0.1", SYSTEMCTL="true")
+        for k in ("GAMER_UID", "ONCE"):
+            e.pop(k, None)
         e.update(kw)
         return e
 
-    def run_helper(self, *args):
-        env = self.env(ONCE="1")
-        return subprocess.run(["bash", HELPER] + list(args or [UID]), env=env, capture_output=True, text=True, timeout=30)
+    def run_helper(self, *args, **env):
+        env = self.env(ONCE="1", **env)
+        return subprocess.run([sys.executable, "-I", HELPER] + list(args or [UID]), env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    def start(self, **env):
+        """The helper running its loop, as the service does."""
+        pr = subprocess.Popen([sys.executable, "-I", HELPER, UID], env=self.env(**env),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(pr)
+        return pr
+
+    def stop(self, pr, sig=signal.SIGTERM):
+        pr.send_signal(sig)
+        out = pr.communicate(timeout=10)[0]
+        return out
+
+    def write_conf(self, text, mode=0o644):
+        write(self.conf, text)
+        os.chmod(self.conf, mode)
 
 
 class HelperTest(Base):
     def test_requires_a_non_root_numeric_uid(self):
         for a in ([], ["0"], ["abc"], ["-1"]):
             r = self.run_helper(*a) if a else subprocess.run(
-                ["bash", HELPER], env=dict(os.environ, CG=self.cg, ONCE="1"), capture_output=True, text=True)
+                [sys.executable, "-I", HELPER], env=dict(os.environ, CG=self.cg, ONCE="1"), capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, a)
 
     def test_no_gaming_slice_no_guests_resets_parents(self):
@@ -93,12 +137,26 @@ class HelperTest(Base):
             self.assertEqual(read(p + "/memory.low"), str(12 * GB))
             self.assertEqual(read(p + "/cpu.weight"), "100")           # no game running
 
-    def test_cpu_weight_rises_while_a_game_runs(self):
+    def test_cpu_weight_follows_the_signal_file(self):
         self.with_gaming()
-        self.set_game(True)
+        for kw, want in ((dict(running=True), "1000"), (dict(running=True, age=60), "100"),   # stale
+                         (dict(running=True, age=-3), "1000"), (dict(running=True, age=-30), "100"),   # future
+                         (dict(running=False), "100")):
+            self.set_game(**kw)
+            self.run_helper()
+            self.assertEqual(read(self.usercg + "/cpu.weight"), want, kw)
+
+    def test_a_symlink_or_directory_is_not_a_signal(self):
+        self.with_gaming()
+        write(self.tmp.name + "/elsewhere", "")
+        os.makedirs(os.path.dirname(self.signal))
+        os.symlink(self.tmp.name + "/elsewhere", self.signal)
         self.run_helper()
-        for p in self.parents:
-            self.assertEqual(read(p + "/cpu.weight"), "1000")
+        self.assertEqual(read(self.usercg + "/cpu.weight"), "100")
+        os.unlink(self.signal)
+        os.makedirs(self.signal)
+        self.run_helper()
+        self.assertEqual(read(self.usercg + "/cpu.weight"), "100")
 
     def test_protection_is_capped_below_reserve(self):
         self.with_gaming(mem=30 * GB)
@@ -124,17 +182,9 @@ class HelperTest(Base):
     def test_term_restores_guests_and_parents(self):
         self.with_gaming()
         self.add_guest("qemu.slice", GB)
-        env = self.env()
-        pr = subprocess.Popen(["bash", HELPER, UID], env=env, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            try:
-                if read(self.usercg + "/memory.low") != "0":
-                    break
-            except OSError:
-                pass
-            time.sleep(0.1)
-        pr.terminate()
-        pr.wait(timeout=10)
+        pr = self.start()
+        self.assertTrue(wait_for(lambda: read(self.usercg + "/memory.low") != "0"))
+        self.stop(pr)
         self.assertEqual(read(self.usercg + "/memory.low"), "0")
         self.assertEqual(read(self.cg + "/qemu.slice/memory.low"), "0")
         self.assertEqual(read(self.cg + "/qemu.slice/cpu.weight"), "100")
@@ -155,6 +205,12 @@ class HelperStateTest(Base):
         self.assertFalse(os.path.exists(self.tmp.name + "/state/%s.state" % UID))
         for p in self.parents:
             self.assertEqual(read(p + "/memory.low"), "0")
+
+    def test_older_state_format_is_still_restored(self):
+        self.add_guest("qemu.slice", GB)
+        write(self.tmp.name + "/state/%s.state" % UID, "%s/qemu.slice/cpu.weight\t500\n" % self.cg)
+        self.run_helper("--reset", UID)
+        self.assertEqual(read(self.cg + "/qemu.slice/cpu.weight"), "500")
 
     def test_reset_restores_vram_protection(self):
         self.with_gaming()

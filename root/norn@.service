@@ -8,6 +8,7 @@ ExecStopPost=/usr/local/sbin/norn --reset %i
 Restart=on-failure
 RestartSec=5
 Nice=10
+TimeoutStopSec=20
 
 [Install]
 WantedBy=multi-user.target

@@ -1,107 +1,809 @@
-#!/bin/bash
+#!/usr/bin/python3 -I
 # norn-managed-file
-# Root helper: gives gaming.slice (Steam + everything it spawns) and virtual machine / container guests
-# first call on RAM, and gives games priority on CPU and VRAM. Protection must be set on every
-# parent group to count, and parents are root-owned, so this passes down exactly what games are using -
-# no more, otherwise the surplus would also protect browsers, builds etc.
-# Usage: norn UID           run until stopped (the systemd template passes the UID)
-#        norn --reset UID   put back everything this helper writes, then exit (ExecStopPost)
-# Test hooks: CG (cgroup root), ONCE (one pass, then exit), MEMINFO (meminfo file), PGREP (pgrep command),
-#             STATE_DIR (default /run/norn), PROC (default /proc).
-# Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when those groups don't exist.
-CG=${CG:-/sys/fs/cgroup}; ONCE=${ONCE:-}; MEMINFO=${MEMINFO:-/proc/meminfo}; PGREP=${PGREP:-pgrep}
-STATE_DIR=${STATE_DIR:-/run/norn}; PROC=${PROC:-/proc}
-RESET=
-if [ "${1:-}" = --reset ]; then RESET=1; shift; fi
-GAMER_UID=${1:-${GAMER_UID:-}}
-if ! [[ $GAMER_UID =~ ^[0-9]+$ ]] || [ "$GAMER_UID" = 0 ]; then
-    echo "usage: norn [--reset] UID   (a non-root numeric user id)" >&2; exit 2
-fi
-RESERVE=$((8 << 30))      # always leave this much unprotected for the rest of the system
-USERCG=$CG/user.slice/user-$GAMER_UID.slice/user@$GAMER_UID.service
-GAMING=$USERCG/gaming.slice
-PARENTS=("$CG/user.slice" "$CG/user.slice/user-$GAMER_UID.slice" "$USERCG")
-GUESTS=("$CG/qemu.slice" "$CG/lxc")
-STATE=$STATE_DIR/$GAMER_UID.state     # lines: "<file>TAB<original value>", written once, removed on restore
+"""Root helper: gives gaming.slice (Steam + everything it spawns) and virtual machine / container guests
+first call on RAM, and gives games priority on CPU and VRAM. Protection must be set on every
+parent group to count, and parents are root-owned, so this passes down exactly what games are using -
+no more, otherwise the surplus would also protect browsers, builds etc.
+Optional game mode (only with a valid root-owned /etc/norn.conf): while a game is active it can keep
+background groups on a few CPUs, hold them to a small part of the L3 cache (resctrl) and freeze chosen
+units. All of it is undone when the game ends, on TERM, at start (after a crash) and by --reset.
+Without /etc/norn.conf every game mode feature is off.
 
-put() { [ -w "$1" ] && echo "$2" 2>/dev/null > "$1"; return 0; }
-num() { local v=0; [ -r "$1" ] && read -r v < "$1"; echo "${v:-0}"; }
+Usage: norn UID           run until stopped (the systemd template passes the UID)
+       norn --reset UID   put back everything this helper writes, then exit (ExecStopPost)
+Test hooks: CG (cgroup root), ONCE (one pass, then exit), TICK (seconds between passes, default 5),
+            MEMINFO, STATE_DIR (default /run/norn), PROC (default /proc), RUN_USER (default /run/user),
+            CONF (default /etc/norn.conf), CONF_OWNER (uid that must own CONF, default 0),
+            SYS (default /sys), RESCTRL (default /sys/fs/resctrl), RESCTRL_FAKE (rmdir may remove files),
+            MOUNT_CMD / UMOUNT_CMD (default "mount -t resctrl resctrl" / "umount"; the mount point is appended),
+            EMPTY_CPUSET_FAILS (an empty cpuset.cpus write fails with ENOSPC, as on some kernels),
+            SYSTEMCTL (default systemctl; asked for AllowedCPUs of system slices before clearing a stray cpuset).
+Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when those groups don't exist.
+"""
+import errno
+import fnmatch
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
 
-dmem_zero() {   # dmem_zero GROUP: lower the VRAM protection of a group to nothing
-    local r _
-    [ -r "$CG/dmem.capacity" ] && [ -d "$1" ] && while read -r r _; do put "$1/dmem.low" "$r 0"; done < "$CG/dmem.capacity"
-}
-parents_reset() {
-    local p
-    for p in "${PARENTS[@]}"; do
-        put "$p/memory.low" 0; put "$p/cpu.weight" 100; dmem_zero "$p"
-    done
-    dmem_zero "$GAMING"
-}
-# Guests: remember each value before first changing it, and never overwrite a remembered one (a restart
-# after a kill must not take our own values for the originals).
-remember() {   # remember FILE
-    [ -r "$1" ] || return 0
-    grep -qsF "$1"$'\t' "$STATE" 2>/dev/null && return 0
-    mkdir -p "$STATE_DIR" && printf '%s\t%s\n' "$1" "$(num "$1")" >> "$STATE"
-}
-guests_restore() {
-    local f v
-    [ -r "$STATE" ] || return 0
-    while IFS=$'\t' read -r f v; do put "$f" "$v"; done < "$STATE"
-    rm -f "$STATE"
-}
-restore_all() { parents_reset; guests_restore; }
+E = os.environ
+CG = E.get("CG", "/sys/fs/cgroup")
+ONCE = E.get("ONCE", "")
+MEMINFO = E.get("MEMINFO", "/proc/meminfo")
+STATE_DIR = E.get("STATE_DIR", "/run/norn")
+PROC = E.get("PROC", "/proc")
+RUN_USER = E.get("RUN_USER", "/run/user")
+CONF = E.get("CONF", "/etc/norn.conf")
+CONF_OWNER = int(E.get("CONF_OWNER", "0"))
+SYS = E.get("SYS", "/sys")
+RESCTRL = E.get("RESCTRL", "/sys/fs/resctrl")
+RESCTRL_FAKE = bool(E.get("RESCTRL_FAKE"))
+MOUNT_CMD = E.get("MOUNT_CMD", "mount -t resctrl resctrl")
+UMOUNT_CMD = E.get("UMOUNT_CMD", "umount")
+EMPTY_CPUSET_FAILS = bool(E.get("EMPTY_CPUSET_FAILS"))
+SYSTEMCTL = E.get("SYSTEMCTL", "systemctl")
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+stop_flag = []              # set by the signal handler
+try:
+    TICK = float(E.get("TICK", "5"))
+except ValueError:
+    TICK = 5.0
+RESERVE = 8 << 30          # always leave this much unprotected for the rest of the system
+SIGNAL_MAX_AGE, SIGNAL_MAX_FUTURE = 15, 5
+MIN_OUTSIDE = 4            # a core split must leave at least this many CPUs for games
+GROUPS = ("norn-game", "norn-background")
+RESERVED = {"info", "mon_groups", "mon_data"}      # resctrl directories that are not control groups
 
-if [ -n "$RESET" ]; then restore_all; exit 0; fi
+GAMER_UID = ""
+CG_USER = CG_USERCG = GAMING = STATE = ""
+PARENTS = []
+GUESTS = [CG + "/qemu.slice", CG + "/lxc"]
+warned = set()
+S = {}                      # persistent state, see load_state
+l3_failed = False           # an L3 attempt failed during this game; not retried until the next one
 
-total=$(( $(awk '/^MemTotal:/{print $2}' "$MEMINFO") * 1024 ))
-sleeper=
-cleanup() { [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; restore_all; exit 0; }
-trap cleanup TERM INT
 
-while :; do
-    # Guests: everything they use is protected (their own configured RAM is the limit).
-    guests=0
-    for g in "${GUESTS[@]}"; do
-        [ -d "$g" ] || continue
-        remember "$g/memory.low"; remember "$g/cpu.weight"
-        put "$g/memory.low" max; put "$g/cpu.weight" 300
-        guests=$(( guests + $(num "$g/memory.current") ))
-    done
+def log(msg):
+    print(msg, flush=True)
+
+
+def log_once(msg):
+    if msg not in warned:
+        warned.add(msg)
+        log(msg)
+
+
+# ---- small file helpers -----------------------------------------------------------------------
+
+def rd(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return None
+
+
+def num(path):
+    v = (rd(path) or "0").split()
+    try:
+        return int(v[0]) if v else 0
+    except ValueError:
+        return 0
+
+
+def put(path, value, must_exist=True):
+    """Write one line to an existing, writable file; anything else is silently skipped. True if written.
+    An empty value writes an empty line."""
+    try:
+        if must_exist and not os.access(path, os.W_OK):
+            return False
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, (str(value) + "\n").encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def isdir_nolink(path):
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+# ---- state: written before every change, removed when everything is restored ------------------
+
+def load_state():
+    st = {"guests": {}, "cpuset": {}, "frozen": [], "l3": {}}
+    try:
+        with open(STATE) as f:
+            raw = f.read()
+    except OSError:
+        return st
+    try:
+        d = json.loads(raw)
+        for k in st:
+            if isinstance(d.get(k), type(st[k])):
+                st[k] = d[k]
+    except (ValueError, AttributeError):
+        for line in raw.splitlines():          # older format: "<file>TAB<original value>"
+            f, sep, v = line.partition("\t")
+            if sep:
+                st["guests"][f] = v
+    return st
+
+
+def save_state():
+    """True if the state is on disk (or there is nothing to keep). A change must not be made when this fails."""
+    if not any(S.values()):
+        try:
+            os.unlink(STATE)
+        except OSError:
+            pass
+        return True
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        tmp = "%s.tmp%d" % (STATE, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(S, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE)
+        return True
+    except OSError as e:
+        log_once("cannot write state (%s); changes that need it are skipped" % e)
+        return False
+
+
+# ---- /etc/norn.conf: strict whitelist, never sourced --------------------------------------------
+
+DEFAULT_CONF = {"core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": []}
+CPULIST_RE = re.compile(r"^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$")
+PAUSE_RE = re.compile(r"^(system|user):[A-Za-z0-9@_.\\-]+\.service$")
+CRITICAL = ["systemd-*", "dbus*", "*pve*", "qemu*", "lxc*", "sshd", "ssh", "sshd@*", "ssh@*", "NetworkManager*",
+            "networking", "gdm*", "sddm*", "lightdm*", "lxdm*", "xdm*", "greetd*", "display-manager*",
+            "plasmalogin*", "cosmic-greeter*", "pipewire*", "wireplumber*", "polkit*", "user@*", "norn*",
+            "getty*", "serial-getty*", "accounts-daemon*", "plasma-*", "kwin*", "gnome-shell*", "gamemode*",
+            "pulseaudio*", "wpa_supplicant*", "iwd*", "dhcpcd*", "ModemManager*", "connman*", "ifup@*",
+            "rtkit-daemon*", "watchdog*", "qmeventd*", "spiceproxy*", "corosync*", "rrdcached*", "ksmtuned*",
+            "zfs*", "lvm2*", "dm-event*", "multipathd*", "smartd*", "udisks2*", "upower*", "bluetooth*", "cron*",
+            "elogind*", "seatd*"]
+
+
+def critical(unit):
+    stem = unit[:-len(".service")].lower()
+    return any(fnmatch.fnmatchcase(stem, p.lower()) for p in CRITICAL)
+
+
+def load_conf():
+    """The settings dict. A missing file means everything off; an unsafe one is refused (everything off)."""
+    conf = dict(DEFAULT_CONF, pause=[])
+    try:
+        st = os.lstat(CONF)
+    except FileNotFoundError:
+        return conf
+    except OSError as e:
+        log_once("%s unreadable (%s); game mode features off" % (CONF, e))
+        return conf
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != CONF_OWNER or st.st_mode & 0o022:
+        log_once("refusing %s: it must be a regular file owned by root and not group/world writable; "
+                 "game mode features off" % CONF)
+        return conf
+    try:
+        with open(CONF, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        log_once("%s unreadable (%s); game mode features off" % (CONF, e))
+        return conf
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1].strip()
+        if not sep:
+            log_once("%s: ignoring line without '=': %.40r" % (CONF, line))
+        elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS"):
+            name = {"CORE_SPLIT": "core_split", "CACHE_SPLIT": "cache_split", "SPLIT_GUESTS": "split_guests"}[key]
+            if val in ("on", "off"):
+                conf[name] = val == "on"
+            else:
+                log_once("%s: %s must be on or off, got %.20r; using off" % (CONF, key, val))
+                conf[name] = False
+        elif key == "BACKGROUND_CPUS":
+            if val == "auto" or CPULIST_RE.match(val):
+                conf["cpus"] = val
+            else:
+                log_once("%s: BACKGROUND_CPUS must be auto or a CPU list like 0-3,16-19; core split off" % CONF)
+                conf["cpus"] = None
+        elif key == "BACKGROUND_CACHE_WAYS":
+            if val == "auto" or (val.isdigit() and 0 < int(val) < 4096):
+                conf["ways"] = val
+            else:
+                log_once("%s: BACKGROUND_CACHE_WAYS must be auto or a number; L3 split off" % CONF)
+                conf["ways"] = None
+        elif key == "PAUSE":
+            conf["pause"] = []
+            for ent in val.split():
+                if not PAUSE_RE.match(ent):
+                    log_once("%s: PAUSE entry %.60r is not scope:unit.service; ignored" % (CONF, ent))
+                elif critical(ent.split(":", 1)[1]):
+                    log_once("%s: PAUSE entry %s is on the list of known core services; refused" % (CONF, ent))
+                else:
+                    conf["pause"].append(ent)
+        else:
+            log_once("%s: unknown key %.30r ignored" % (CONF, key))
+    return conf
+
+
+# ---- CPU lists and topology -----------------------------------------------------------------------
+
+def parse_cpulist(text):
+    """'0-3,8' -> {0,1,2,3,8}; None if malformed; empty text is the empty set."""
+    out = set()
+    text = (text or "").strip()
+    if not text:
+        return out
+    for part in text.split(","):
+        a, sep, b = part.partition("-")
+        try:
+            lo = int(a)
+            hi = int(b) if sep else lo
+        except ValueError:
+            return None
+        if lo > hi or hi > 65535:
+            return None
+        out.update(range(lo, hi + 1))
+    return out
+
+
+def fmt_cpulist(cpus):
+    cur, out, i = sorted(cpus), [], 0
+    while i < len(cur):
+        j = i
+        while j + 1 < len(cur) and cur[j + 1] == cur[j] + 1:
+            j += 1
+        out.append(str(cur[i]) if i == j else "%d-%d" % (cur[i], cur[j]))
+        i = j + 1
+    return ",".join(out)
+
+
+def auto_background(online):
+    """First 2 physical cores plus SMT siblings; only on a machine with at least 6 physical cores that share
+    one L3 covering every online CPU. Returns (cpus or None, reason)."""
+    cores = {}                      # (package, core id) -> set of cpus
+    for c in online:
+        base = "%s/devices/system/cpu/cpu%d" % (SYS, c)
+        pkg, core = rd(base + "/topology/physical_package_id"), rd(base + "/topology/core_id")
+        if pkg is None or core is None:
+            return None, "no CPU topology in sysfs"
+        cores.setdefault((pkg, core), set()).add(c)
+        l3 = None
+        try:
+            idxs = sorted(os.listdir(base + "/cache"))
+        except OSError:
+            idxs = []
+        for idx in idxs:
+            if rd("%s/cache/%s/level" % (base, idx)) == "3":
+                l3 = parse_cpulist(rd("%s/cache/%s/shared_cpu_list" % (base, idx)))
+                break
+        if l3 != online:
+            return None, "the CPUs do not share a single L3 cache"
+    if len(cores) < 6:
+        return None, "fewer than 6 physical cores"
+    first = sorted(cores.values(), key=min)[:2]
+    return first[0] | first[1], ""
+
+
+def background_cpus(conf, quiet=False):
+    """The CPUs to keep background groups on, or None (logged once unless quiet) when the split cannot be used."""
+    log_once_ = (lambda m: None) if quiet else log_once
+    if conf["cpus"] is None:
+        return None                     # bad value, already logged
+    online = parse_cpulist(rd(SYS + "/devices/system/cpu/online"))
+    if not online:
+        log_once_("core split unsupported: cannot read the online CPUs")
+        return None
+    if conf["cpus"] == "auto":
+        cpus, why = auto_background(online)
+        if cpus is None:
+            log_once_("core split unsupported: %s" % why)
+        return cpus
+    cpus = parse_cpulist(conf["cpus"])
+    if not cpus or not cpus <= online or len(online - cpus) < MIN_OUTSIDE:
+        log_once_("BACKGROUND_CPUS %s rejected: it must be non-empty, online, and leave at least %d CPUs "
+                 "for games; core split off" % (conf["cpus"], MIN_OUTSIDE))
+        return None
+    return cpus
+
+
+# ---- game signal ----------------------------------------------------------------------------------
+
+def game_active():
+    """The watcher touches RUN_USER/UID/norn/game-active every tick while a game is active. Only a regular
+    file (not a symlink) with a fresh mtime counts; its content is never read."""
+    try:
+        st = os.lstat("%s/%s/norn/game-active" % (RUN_USER, GAMER_UID))
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return -SIGNAL_MAX_FUTURE <= time.time() - st.st_mtime < SIGNAL_MAX_AGE
+
+
+# ---- freeze and thaw (thaw is always the first restore step) -----------------------------------------
+
+def thaw():
+    for path in list(S["frozen"]):
+        if path.startswith(CG + "/"):
+            put(path + "/cgroup.freeze", 0)
+    if S["frozen"]:
+        S["frozen"] = []
+        save_state()
+
+
+def pause_dirs(conf):
+    """Existing cgroup directories for the configured PAUSE units: system.slice/UNIT or the user's app.slice/UNIT
+    or background.slice/UNIT, one level deep, never through a symlink."""
+    out = []
+    for ent in conf["pause"]:
+        scope, unit = ent.split(":", 1)
+        slices = [CG + "/system.slice"] if scope == "system" else [CG_USERCG + "/app.slice", CG_USERCG + "/background.slice"]
+        for sl in slices:
+            if isdir_nolink(sl) and isdir_nolink(sl + "/" + unit):
+                out.append(sl + "/" + unit)
+    return out
+
+
+def freeze_tick(conf):
+    for d in pause_dirs(conf):
+        if d in S["frozen"] or rd(d + "/cgroup.freeze") != "0":
+            continue
+        S["frozen"].append(d)         # recorded first: a crash must not leave an unrecorded frozen unit
+        if not save_state():
+            S["frozen"].remove(d)
+            continue
+        if put(d + "/cgroup.freeze", 1):
+            log("froze %s" % d)
+        else:
+            S["frozen"].remove(d)
+            save_state()
+
+
+# ---- core split ----------------------------------------------------------------------------------
+
+def split_dirs(guests=True):
+    d = [CG + "/system.slice", CG_USERCG + "/app.slice", CG_USERCG + "/background.slice"]
+    return d + [CG + "/lxc", CG + "/qemu.slice"] if guests else d
+
+
+def write_cpuset(f, value):
+    """One write to a cpuset.cpus file. True if it worked."""
+    if EMPTY_CPUSET_FAILS and not value:
+        return False
+    return put(f, value)
+
+
+def reset_cpuset(f, orig):
+    """Put back a cpuset.cpus value. An empty original is written as an empty line; where the kernel refuses that
+    on a populated group, the full online CPU list says the same thing."""
+    if write_cpuset(f, orig):
+        return True
+    if not orig:
+        online = rd(SYS + "/devices/system/cpu/online")
+        if online and write_cpuset(f, online):
+            return True
+    return False
+
+
+def core_split_apply(cpus, guests):
+    """Guests (qemu.slice, lxc) are moved only when SPLIT_GUESTS is on."""
+    want = fmt_cpulist(cpus)
+    for d in split_dirs(guests):
+        if not isdir_nolink(d):
+            continue
+        f = d + "/cpuset.cpus"
+        cur = rd(f)
+        if cur is None:
+            log_once("%s has no cpuset.cpus (cpuset controller not enabled there); left alone" % d)
+            continue
+        if f in S["cpuset"] or parse_cpulist(cur) == cpus:
+            continue                  # already ours (or changed by someone else since: don't fight over it)
+        S["cpuset"][f] = {"orig": cur, "wrote": want}      # original first; empty is a valid original
+        if not save_state():
+            del S["cpuset"][f]
+            continue
+        if write_cpuset(f, want):
+            log("core split: %s -> %s" % (f, want))
+        else:
+            del S["cpuset"][f]
+            save_state()
+
+
+def core_split_restore():
+    """Undo each recorded write. A record goes only after a successful write (or when there is nothing of ours
+    left to undo); a failed write is logged and retried on the next pass."""
+    for f, rec in list(S["cpuset"].items()):
+        cur = rd(f)
+        if cur is not None and parse_cpulist(cur) == parse_cpulist(rec.get("wrote")):
+            if not reset_cpuset(f, rec.get("orig", "")):
+                log_once("could not restore %s; will retry" % f)
+                continue
+        del S["cpuset"][f]
+        save_state()
+
+
+def allowed_cpus_set(d):
+    """True if systemd has AllowedCPUs on this system slice (then the value is the admin's, not ours). Unknown
+    counts as set. User manager slices are not checked: that is not cheaply knowable from here."""
+    if not d.startswith(CG + "/") or d.startswith(CG_USER + "/"):
+        return False
+    unit = os.path.basename(d) + ("" if d.endswith(".slice") else ".slice")
+    try:
+        r = subprocess.run(shlex.split(SYSTEMCTL) + ["show", "-p", "AllowedCPUs", "--value", unit],
+                           capture_output=True, text=True, timeout=5, preexec_fn=unblock_signals)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return r.returncode != 0 or bool(r.stdout.strip())
+
+
+def clear_orphans(conf, cpus):
+    """With the core split on: a target group already set to our background list with no record (state lost)
+    is cleared, unless systemd itself sets AllowedCPUs there."""
+    if not conf["core_split"]:
+        return
+    for d in split_dirs(conf["split_guests"]):
+        f = d + "/cpuset.cpus"
+        cur = rd(f)
+        if isdir_nolink(d) and f not in S["cpuset"] and cur and parse_cpulist(cur) == cpus \
+                and not allowed_cpus_set(d):
+            if reset_cpuset(f, ""):
+                log("cleared %s: it held the background CPU list with no record of us" % f)
+
+
+# ---- L3 (resctrl) ----------------------------------------------------------------------------------
+
+def unblock_signals():
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)      # children must not inherit our blocked set
+
+
+def run(cmd):
+    try:
+        return subprocess.run(shlex.split(cmd) + [RESCTRL], capture_output=True, timeout=20,
+                              preexec_fn=unblock_signals).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resctrl_mounted():
+    return os.path.exists(RESCTRL + "/schemata")
+
+
+def rmgroup(path):
+    try:
+        os.rmdir(path)
+    except OSError as e:
+        if RESCTRL_FAKE and e.errno == errno.ENOTEMPTY:      # a fake tree has real files in the group
+            shutil.rmtree(path)
+        else:
+            raise
+
+
+def foreign_groups():
+    try:
+        return sorted(n for n in os.listdir(RESCTRL)
+                      if n not in RESERVED and n not in GROUPS and isdir_nolink(RESCTRL + "/" + n))
+    except OSError:
+        return []
+
+
+def l3_teardown():
+    """Remove both groups; unmount only if we mounted it. Safe to call at any time."""
+    for g in GROUPS:
+        if isdir_nolink(RESCTRL + "/" + g):
+            try:
+                rmgroup(RESCTRL + "/" + g)
+            except OSError as e:
+                log("cannot remove %s: %s" % (g, e))
+    if S["l3"].get("mounted") and resctrl_mounted():
+        if foreign_groups():
+            log("resctrl has other control groups now; removed ours and left it mounted")
+        else:
+            run(UMOUNT_CMD)
+    S["l3"] = {}
+    save_state()
+
+
+def l3_plan(ways_conf, cbm_mask, min_bits):
+    """(game mask, background mask, N), or (None, None, reason)."""
+    total = bin(cbm_mask).count("1")
+    n = max(total // 8, 2, min_bits) if ways_conf == "auto" else int(ways_conf)
+    if n < max(min_bits, 1) or n >= total:
+        return None, None, "BACKGROUND_CACHE_WAYS %s is outside %d..%d" % (ways_conf, max(min_bits, 1), total - 1)
+    return cbm_mask, (1 << n) - 1, n
+
+
+def l3_domains():
+    """L3 domain ids from the root schemata; None if there is no plain L3 line (no support, or code/data split)."""
+    for line in (rd(RESCTRL + "/schemata") or "").splitlines():
+        line = line.strip()          # the kernel right-aligns the lines, and MB may come first
+        if line.startswith("L3:"):
+            ids = [p.partition("=")[0].strip() for p in line[3:].split(";") if "=" in p]
+            return [i for i in ids if i.isdigit()] or None
+    return None
+
+
+def l3_undo(why):
+    global l3_failed
+    status = rd(RESCTRL + "/info/last_cmd_status")
+    log("L3 split failed (%s%s); undone" % (why, "; kernel says: " + status if status and status != "ok" else ""))
+    l3_failed = True
+    l3_teardown()
+
+
+def l3_create(conf, cpus):
+    """Mount if needed, create both groups. True when in place; otherwise everything is undone or untouched.
+    Once we have mounted for this game, any skip or failure stops further attempts until the next game, so it
+    never mounts and unmounts every tick."""
+    global l3_failed
+    if not conf["core_split"] or not cpus:
+        log_once("CACHE_SPLIT needs a working CORE_SPLIT; L3 split skipped")
+        return False
+    if conf["ways"] is None:
+        return False                    # bad value, already logged
+    if not os.path.isdir(RESCTRL):
+        log_once("L3 split skipped: no resctrl directory (CPU or kernel without cache allocation)")
+        return False
+    mounted_now = False
+
+    def skip(msg):
+        global l3_failed
+        log_once(msg)
+        l3_teardown()                   # unmounts only if we mounted it just now
+        if mounted_now:
+            l3_failed = True
+        return False
+
+    if not resctrl_mounted():
+        S["l3"] = {"mounted": True}     # recorded before mounting; cleared again if the mount fails
+        if not save_state():
+            S["l3"] = {}
+            return False
+        mounted_now = True
+        if not run(MOUNT_CMD) or not resctrl_mounted():
+            S["l3"] = {}
+            save_state()
+            l3_failed = True
+            log_once("L3 split skipped: could not mount resctrl")
+            return False
+    foreign = foreign_groups()
+    if foreign:
+        return skip("L3 split skipped: resctrl already has other control groups (%s); leaving it alone"
+                    % ", ".join(foreign[:3]))
+    try:
+        cbm = int(rd(RESCTRL + "/info/L3/cbm_mask") or "", 16)
+        min_bits = int(rd(RESCTRL + "/info/L3/min_cbm_bits") or "1")
+    except ValueError:
+        return skip("L3 split skipped: no L3 information in resctrl")
+    doms = l3_domains()
+    game, bg, n = l3_plan(conf["ways"], cbm, min_bits)
+    if not doms or game is None:
+        return skip("L3 split skipped: %s" % (n if doms else "no L3 allocation in schemata"))
+    S["l3"]["active"] = True
+    if not save_state():
+        return skip("L3 split skipped: state could not be saved")
+    try:
+        for g, mask in (("norn-game", game), ("norn-background", bg)):
+            os.makedirs(RESCTRL + "/" + g, exist_ok=True)
+            with open(RESCTRL + "/" + g + "/schemata", "w") as f:       # L3 lines only, never MB
+                f.write("L3:" + ";".join("%s=%x" % (d, mask) for d in doms) + "\n")
+        with open(RESCTRL + "/norn-background/cpus_list", "w") as f:
+            f.write(fmt_cpulist(cpus) + "\n")
+    except OSError as e:
+        l3_undo(str(e))
+        return False
+    log("L3 split: background gets %d of %d ways" % (n, bin(cbm).count("1")))
+    return True
+
+
+def l3_tick(conf, cpus):
+    if l3_failed:
+        return
+    if not S["l3"].get("active") and not l3_create(conf, cpus):
+        return
+    # every tick: threads of the game and session groups go to the full-cache group
+    tasks = RESCTRL + "/norn-game/tasks"
+    have = set((rd(tasks) or "").split())
+    for top in (GAMING, CG_USERCG + "/session.slice"):
+        for root, _dirs, files in os.walk(top):
+            if "cgroup.threads" not in files:
+                continue
+            for tid in (rd(root + "/cgroup.threads") or "").split():
+                if tid in have:
+                    continue
+                have.add(tid)
+                try:
+                    fd = os.open(tasks, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+                    try:
+                        os.write(fd, (tid + "\n").encode())
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass              # the thread vanished, or the kernel refused this one
+
+
+# ---- restore (the one path for game end, TERM, --reset and start) -----------------------------------
+
+def dmem_zero(group):
+    cap = CG + "/dmem.capacity"
+    if os.access(cap, os.R_OK) and os.path.isdir(group):
+        for line in (rd(cap) or "").splitlines():
+            r = line.split()
+            if r:
+                put(group + "/dmem.low", "%s 0" % r[0])
+
+
+def parents_reset():
+    for p in PARENTS:
+        put(p + "/memory.low", 0)
+        put(p + "/cpu.weight", 100)
+        dmem_zero(p)
+    dmem_zero(GAMING)
+
+
+def guests_restore():
+    for f, v in list(S["guests"].items()):
+        put(f, v)
+    S["guests"] = {}
+    save_state()
+
+
+def step(fn):
+    try:
+        fn()
+    except Exception as e:       # one failing step must not stop the others
+        log("restore step %s failed: %r" % (fn.__name__, e))
+
+
+def restore_game():
+    global l3_failed
+    step(thaw)                   # first, and independent of everything else
+    step(l3_teardown)
+    step(core_split_restore)
+    l3_failed = False
+
+
+def restore_all():
+    restore_game()
+    step(parents_reset)
+    step(guests_restore)
+
+
+def remember(f):
+    """Remember a guest value before first changing it; never overwrite a remembered one (a restart after a
+    kill must not take our own values for the originals). False if it could not be saved."""
+    if os.access(f, os.R_OK) and f not in S["guests"]:
+        S["guests"][f] = rd(f) or "0"
+        if not save_state():
+            del S["guests"][f]
+            return False
+    return True
+
+
+# ---- main ------------------------------------------------------------------------------------------
+
+def tick(conf, total):
+    guests = 0
+    for g in GUESTS:
+        if not os.path.isdir(g):
+            continue
+        if remember(g + "/memory.low") and remember(g + "/cpu.weight"):
+            put(g + "/memory.low", "max")
+            put(g + "/cpu.weight", 300)
+        guests += num(g + "/memory.current")
     # A guest started from a terminal inherits the desktop apps' OOM score; make it no likelier a victim
     # than the system. Selected by cgroup, not by process name.
-    if [ -d "$CG/qemu.slice" ]; then
-        while IFS= read -r f; do
-            while read -r pid; do
-                v=$(num "$PROC/$pid/oom_score_adj")
-                (( v > 0 )) && put "$PROC/$pid/oom_score_adj" 0
-            done < "$f"
-        done < <(find "$CG/qemu.slice" -name cgroup.procs 2>/dev/null)
-    fi
+    if os.path.isdir(CG + "/qemu.slice"):
+        for root, _dirs, files in os.walk(CG + "/qemu.slice"):
+            if "cgroup.procs" in files:
+                for pid in (rd(root + "/cgroup.procs") or "").split():
+                    f = "%s/%s/oom_score_adj" % (PROC, pid)
+                    if pid.isdigit() and num(f) > 0:
+                        put(f, 0)
 
-    if [ -d "$GAMING" ]; then
-        # RAM: games + desktop session (compositor, audio), capped so the system keeps RESERVE.
-        want=$(( $(num "$GAMING/memory.current") + $(num "$USERCG/session.slice/memory.current") ))
-        cap=$(( total - guests - RESERVE )); (( cap < 0 )) && cap=0
-        (( want > cap )) && want=$cap
-        # CPU: outrank guests and system services only while a game is actually running.
-        weight=100
-        "$PGREP" -u "$GAMER_UID" -f '/reaper SteamLaunch ' >/dev/null && weight=1000
-        for p in "${PARENTS[@]}"; do
-            put "$p/memory.low" "$want"; put "$p/cpu.weight" "$weight"
-            grep -qsw dmem "$p/cgroup.subtree_control" || put "$p/cgroup.subtree_control" +dmem
-        done
-        # VRAM: evict other apps' buffers before the game's.
-        if [ -r "$GAMING/dmem.current" ]; then
-            while read -r region used; do
-                put "$GAMING/dmem.low" "$region max"
-                for p in "${PARENTS[@]}"; do put "$p/dmem.low" "$region $used"; done
-            done < "$GAMING/dmem.current"
-        fi
-    else
-        parents_reset
-    fi
-    [ -n "$ONCE" ] && break
-    sleep 5 & sleeper=$!; wait "$sleeper"; sleeper=
-done
+    active = game_active()
+    if os.path.isdir(GAMING):
+        want = num(GAMING + "/memory.current") + num(CG_USERCG + "/session.slice/memory.current")
+        want = min(want, max(total - guests - RESERVE, 0))
+        weight = 1000 if active else 100      # outrank guests and system services only while a game runs
+        for p in PARENTS:
+            put(p + "/memory.low", want)
+            put(p + "/cpu.weight", weight)
+            if "dmem" not in (rd(p + "/cgroup.subtree_control") or "").split():
+                put(p + "/cgroup.subtree_control", "+dmem")
+        if os.access(GAMING + "/dmem.current", os.R_OK):      # VRAM: evict other apps' buffers before the game's
+            for line in (rd(GAMING + "/dmem.current") or "").splitlines():
+                r = line.split()
+                if len(r) >= 2:
+                    put(GAMING + "/dmem.low", "%s max" % r[0])
+                    for p in PARENTS:
+                        put(p + "/dmem.low", "%s %s" % (r[0], r[1]))
+    else:
+        parents_reset()
+
+    if not active:
+        if S["frozen"] or S["cpuset"] or S["l3"] or l3_failed:
+            restore_game()
+        return
+    cpus = background_cpus(conf) if conf["core_split"] else None
+    if cpus:
+        core_split_apply(cpus, conf["split_guests"])
+    if conf["cache_split"]:
+        l3_tick(conf, cpus)
+    if conf["pause"]:
+        freeze_tick(conf)
+
+
+def main(argv):
+    global GAMER_UID, CG_USER, CG_USERCG, GAMING, STATE, PARENTS, S
+    reset = argv[:1] == ["--reset"]
+    args = argv[1:] if reset else argv
+    GAMER_UID = args[0] if args else E.get("GAMER_UID", "")
+    if not re.fullmatch(r"[0-9]+", GAMER_UID) or GAMER_UID == "0":
+        print("usage: norn [--reset] UID   (a non-root numeric user id)", file=sys.stderr)
+        return 2
+    CG_USER = "%s/user.slice/user-%s.slice" % (CG, GAMER_UID)
+    CG_USERCG = "%s/user@%s.service" % (CG_USER, GAMER_UID)
+    GAMING = CG_USERCG + "/gaming.slice"
+    PARENTS = [CG + "/user.slice", CG_USER, CG_USERCG]
+    STATE = "%s/%s.state" % (STATE_DIR, GAMER_UID)
+    # TERM and INT are collected, never delivered: a restore (or --reset) cannot be cut short by a burst of them.
+    # The handler (flag only) covers the instant before the block takes effect, so no signal is ever lost.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, lambda *_: stop_flag.append(1))
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    S = load_state()
+    restore_all()                # stale state after a crash is put back before anything else
+    conf = load_conf()
+    bg = background_cpus(conf, quiet=True)
+    if bg:
+        step(lambda: clear_orphans(conf, bg))
+    if reset:
+        for d in pause_dirs(conf):           # backstop: thaw every configured unit, recorded or not
+            if rd(d + "/cgroup.freeze") == "1":
+                put(d + "/cgroup.freeze", 0)
+        return 0
+
+    total = 0
+    for line in (rd(MEMINFO) or "").splitlines():
+        if line.startswith("MemTotal:"):
+            total = int(line.split()[1]) * 1024
+    stop = bool(stop_flag)
+    if not ONCE:
+        log("norn running for user id %s" % GAMER_UID)
+    while not stop:
+        try:
+            tick(conf, total)
+        except Exception as e:   # keep going whatever happens; restore still runs at exit
+            log("tick error: %r" % (e,))
+        if ONCE:
+            return 0
+        stop = signal.sigtimedwait(STOP_SIGNALS, TICK) is not None or bool(stop_flag)
+    restore_all()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

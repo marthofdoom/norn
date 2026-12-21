@@ -11,14 +11,21 @@ GameMode, adds what it lacks, and will profile games to keep only the settings t
   the same disks. It returns only if profiling shows disk contention hurting games.
 
 ## Phase 2: Game Mode
-Switched on when a game starts and undone when it exits. Every item has its own toggle.
-- L3 cache: give games the whole cache and hold background work to a small part (resctrl).
-- CPU: keep guests and background work on a few cores; games may use all of them.
+Switched on when a game starts and undone when it exits.
+Done (settings in `/etc/norn.conf`, read by the root service at start):
+- Real game versus launcher: a mod-manager tree counts only while a game program runs; GameMode registration
+  and a game-active signal file follow that.
+- L3 cache: whole cache for games, a few ways for background work (resctrl).
+- CPU: system services and background apps on a few cores; guests only if asked.
 - Pause chosen background jobs and resume them afterwards. Guests are never paused.
+- Health tab in the window (read-only, "Intentional" marks).
+- Non-Steam shortcut names.
+
+Next:
+- In-app toggles for each feature, with the root service accepting only a fixed list of validated settings over
+  D-Bus with polkit.
 - GPU: full clocks or a fixed, sustainable clock. Raising the power limit is off by default.
-- Health check: Resizable BAR (and which link in the chain blocks it), VRR, missing services. Any item can be
-  marked intentional and is then not flagged. Norn never changes firmware settings or CPU clock limits.
-- The root service accepts only a fixed list of validated settings, over D-Bus with polkit.
+- Norn never changes firmware settings or CPU clock limits.
 
 ## Phase 3: profiling
 - Record: frame times (MangoHud), CPU per thread, L3 use and memory bandwidth, GPU load, clocks and video

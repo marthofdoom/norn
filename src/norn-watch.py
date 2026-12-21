@@ -13,6 +13,7 @@ import norn_common as gp
 
 INTERVAL = 3
 BACKOFF = 60
+LEAVE_TICKS = 2     # inactive ticks in a row before a game tree stops counting as active
 
 
 def log(msg):
@@ -26,7 +27,7 @@ def state_path():
 
 
 class Watcher:
-    def __init__(self, dry, state=None):
+    def __init__(self, dry, state=None, signal_file=None):
         self.dry = dry
         self.state = state if state is not None else state_path()
         self.owned = set()      # (pid, start) of companions we registered or may have registered
@@ -36,6 +37,11 @@ class Watcher:
         self.retry = {}         # (pid, start) -> monotonic time before which we don't try again
         self.warned = set()
         self.stop = False
+        self.idle = {}          # reaper (pid, start) -> consecutive ticks its tree was not an active game
+        self.active_keys = set()
+        self.eligible = {}      # reaper key -> True if an active game process of its tree is in gaming.slice
+        self.signal = signal_file if signal_file is not None else gp.signal_path()
+        self.signalled = False
 
     def save_state(self):
         """Atomically write the owned set so a crash cannot leave a registration behind unnoticed."""
@@ -54,7 +60,8 @@ class Watcher:
 
     def recover(self):
         """At start: unregister companions a previous run registered (or tried to) and may not have cleaned up.
-        The loop registers them again if they still qualify."""
+        The loop registers them again if they still qualify. A signal file left by a crash is removed."""
+        self.clear_signal()
         if self.dry or not self.state:
             return
         try:
@@ -160,6 +167,64 @@ class Watcher:
                 pass
         log("moved %s (%d pids: %s) to gaming.slice" % (name, len(pids), pids[:6]))
 
+    def touch_signal(self):
+        """Tell the root helper a game is active: refresh the file's modification time every tick."""
+        if not self.signal:
+            return
+        if self.dry:
+            if not self.signalled:
+                log("would signal game active")
+            self.signalled = True
+            return
+        try:
+            os.makedirs(os.path.dirname(self.signal), exist_ok=True)
+            if os.path.islink(self.signal):
+                os.unlink(self.signal)
+            with open(self.signal, "ab"):
+                pass
+            os.utime(self.signal)
+            self.signalled = True
+        except OSError as e:
+            if "signal" not in self.warned:
+                self.warned.add("signal")
+                log("could not write the game-active signal: %s" % e)
+
+    def clear_signal(self):
+        if self.signal and not self.dry:
+            try:
+                os.unlink(self.signal)
+            except OSError:
+                pass
+        self.signalled = False
+
+    def active_games(self, procs, launchers, ignore):
+        """Reaper pids whose tree is an active game. A tree must be inactive LEAVE_TICKS ticks in a row before
+        it stops counting, so a launcher handing over to its game does not flap."""
+        out = []
+        seen = set()
+        for pid, p in procs.items():
+            if not gp.is_reaper(p):
+                continue
+            k = (pid, p.start)
+            seen.add(k)
+            pids = gp.game_pids(procs, pid, launchers, ignore)
+            if pids:
+                self.idle[k] = 0
+                out.append(pid)
+                self.eligible[k] = gp.in_gaming_slice(gp.cgroup_path(pid))      # the reaper's own group
+                if not self.eligible[k] and ("outside", k) not in self.warned:
+                    self.warned.add(("outside", k))
+                    log("game pid %d is outside gaming.slice; it gets no game mode (registered with GameMode only)" % pid)
+            else:
+                self.idle[k] = self.idle.get(k, LEAVE_TICKS) + 1
+                if k in self.active_keys and self.idle[k] < LEAVE_TICKS:
+                    out.append(pid)
+        for k in [k for k in self.idle if k not in seen]:
+            del self.idle[k]
+            self.eligible.pop(k, None)
+        self.active_keys = {(pid, procs[pid].start) for pid in out}
+        return out
+
     def tick(self):
         self.procs = procs = gp.scan()
         key = lambda pid: (pid, procs[pid].start)
@@ -171,7 +236,13 @@ class Watcher:
                     log("ignoring companion rule %r: it names only an interpreter" % c["match"])
             elif c["enabled"]:
                 comps.append(c)
-        games = [pid for pid, p in procs.items() if gp.is_reaper(p)]
+        launchers, ignore = gp.load_launchers()
+        games = self.active_games(procs, launchers, ignore)
+        # the root helper's signal goes first, before any GameMode D-Bus call (those can block)
+        if any(self.eligible.get((pid, procs[pid].start)) for pid in games):
+            self.touch_signal()
+        else:
+            self.clear_signal()
         live = {key(p) for p in procs}
         for d in (self.game_known, self.comp_known, self.retry):
             for k in [k for k in d if k not in live]:
@@ -180,9 +251,13 @@ class Watcher:
             self.owned &= live
             self.save_state()
 
-        self.retry_leftovers(set(self.comp_known))
+        # a game tree that stopped being active (launcher only) is unregistered if we registered it
+        for k in list(self.game_known):
+            if k[0] not in games and self.game_known.pop(k):
+                self.unregister(k, "game")
+        self.retry_leftovers(set(self.comp_known) | set(self.game_known))
         for pid in games:
-            self.register(self.game_known, key(pid), "game AppId=" + gp.appid(procs[pid]))
+            self.register(self.game_known, key(pid), "game AppId=" + gp.appid(procs[pid]), track=True)
 
         # companion roots: enabled matches, minus protected processes and the watcher's own ancestry
         mine = gp.ancestors(procs, os.getpid())
@@ -222,9 +297,11 @@ class Watcher:
                 self.move(name, batch)
 
     def shutdown(self):
-        for k, ours in list(self.comp_known.items()):
-            if ours:
-                self.unregister(k, "companion")
+        for known, what in ((self.comp_known, "companion"), (self.game_known, "game")):
+            for k, ours in list(known.items()):
+                if ours:
+                    self.unregister(k, what)
+        self.clear_signal()
 
 
 def main():

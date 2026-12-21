@@ -88,7 +88,7 @@ class RootInstall(Base):
         c = self.calls()
         for u in ("1000", "77", "4242"):
             self.assertIn("systemctl disable --now norn@%s.service" % u, c)
-        for f in ("usr/local/sbin/norn", "etc/systemd/system/norn@.service", "etc/gamemode.ini"):
+        for f in ("usr/local/sbin/norn", "etc/systemd/system/norn@.service", "etc/gamemode.ini", "etc/norn.conf"):
             self.assertFalse(os.path.exists(self.p(f)), f)
 
     def test_no_zram_installs_only_the_watermark(self):
@@ -150,6 +150,77 @@ class RootInstall(Base):
         for v in ("", "0", "abc"):
             self.assertEqual(self.sh(SUDO_UID=v).returncode, 1, v)
         self.assertEqual(self.calls(), [])
+
+
+class ConfInstall(Base):
+    def conf(self):
+        with open(self.p("etc/norn.conf")) as f:
+            return f.read()
+
+    def put_conf(self, text):
+        os.makedirs(self.p("etc"), exist_ok=True)
+        with open(self.p("etc/norn.conf"), "w") as f:
+            f.write(text)
+
+    def test_plain_install_writes_the_all_off_file(self):
+        r = self.sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.conf()
+        self.assertIn("norn-managed-file", t)
+        for line in ("CORE_SPLIT=off", "CACHE_SPLIT=off", "SPLIT_GUESTS=off", 'PAUSE=""'):
+            self.assertIn(line + "\n", t)
+        self.assertEqual(os.stat(self.p("etc/norn.conf")).st_mode & 0o022, 0)
+
+    def test_plain_install_never_changes_an_existing_file(self):
+        for text in ("CORE_SPLIT=on\n", "# norn-managed-file\nCORE_SPLIT=on\nPAUSE=\"x\"\n"):
+            self.put_conf(text)
+            r = self.sh()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.conf(), text)
+
+    def test_game_mode_installs_core_and_cache_split_on_and_pause_empty(self):
+        r = self.sh("--game-mode")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.conf()
+        self.assertIn("CORE_SPLIT=on\n", t)
+        self.assertIn("CACHE_SPLIT=on\n", t)
+        self.assertIn("SPLIT_GUESTS=off\n", t)
+        self.assertIn('PAUSE=""\n', t)
+        self.assertIn("systemctl restart norn@4242.service", self.calls())
+
+    def test_game_mode_edits_only_the_two_keys_of_a_marked_file(self):
+        self.put_conf("# norn-managed-file\n# my note\nCORE_SPLIT=off\nBACKGROUND_CPUS=0-3\nSPLIT_GUESTS=on\n"
+                      "CACHE_SPLIT=off\nPAUSE=\"system:a.service\"\n")
+        self.assertEqual(self.sh("--game-mode").returncode, 0)
+        self.assertEqual(self.conf(), "# norn-managed-file\n# my note\nCORE_SPLIT=on\nBACKGROUND_CPUS=0-3\n"
+                         "SPLIT_GUESTS=on\nCACHE_SPLIT=on\nPAUSE=\"system:a.service\"\n")
+        self.put_conf("# norn-managed-file\nPAUSE=\"x\"\n")                 # keys missing: added
+        self.assertEqual(self.sh("--game-mode").returncode, 0)
+        t = self.conf()
+        self.assertIn('PAUSE="x"\n', t)
+        self.assertIn("CORE_SPLIT=on\n", t)
+        self.assertIn("CACHE_SPLIT=on\n", t)
+
+    def test_a_marked_file_without_a_final_newline_gets_a_clean_appended_key(self):
+        self.put_conf("# norn-managed-file\nCORE_SPLIT=off\nPAUSE=\"x\"")
+        self.assertEqual(self.sh("--game-mode").returncode, 0)
+        self.assertEqual(self.conf(), '# norn-managed-file\nCORE_SPLIT=on\nPAUSE="x"\nCACHE_SPLIT=on\n')
+
+    def test_game_mode_never_replaces_a_foreign_file(self):
+        self.put_conf("CORE_SPLIT=off\n")
+        r = self.sh("--game-mode")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.conf(), "CORE_SPLIT=off\n")
+        self.assertIn("norn.conf", r.stderr)
+
+    def test_uninstall_removes_a_marked_file_only(self):
+        self.sh("--game-mode")
+        self.assertEqual(self.sh("uninstall").returncode, 0)
+        self.assertFalse(os.path.exists(self.p("etc/norn.conf")))
+        self.put_conf("CORE_SPLIT=on\n")
+        r = self.sh("uninstall")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.conf(), "CORE_SPLIT=on\n")
 
 
 class UserInstall(Base):
