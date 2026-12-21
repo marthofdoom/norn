@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Launch page: shows each game's Steam launch options and the line that adds `norn-run`; applies and restores it only
+  while Steam is closed, with a backup.
+- `norn-run`: a chosen core layout (all threads unless you choose) and, if switched on, frame-rate lines from Wine; starts
+  the game unchanged if anything goes wrong. `norn-setup --user` writes it to `~/.local/bin`; it keeps games starting
+  after Norn is removed.
+- Health page: BORE, NTsync loaded at boot, and what is in effect for running games.
+- Not tested with a real game.
+
 ## 0.1.0 - 2026-12-21
 
 First release. Nothing in it has been tested with a real game.

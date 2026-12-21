@@ -456,6 +456,43 @@ class UserInstall(Base):
                            capture_output=True, text=True, timeout=60)
         self.assertNotIn("still present", r.stderr)
 
+    def test_uninstall_keeps_a_passthrough_while_steam_names_norn_run(self):
+        self.assertEqual(self.sh("--user").returncode, 0)
+        cfg = self.home + "/.local/share/Steam/userdata/1/config/localconfig.vdf"
+        os.makedirs(os.path.dirname(cfg))
+        with open(cfg, "w") as f:
+            f.write('"LaunchOptions" "/x/norn-run %command%"\n')
+        self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+        stub = self.home + "/.local/bin/norn-run"
+        with open(stub) as f:
+            self.assertEqual(f.read(), '#!/bin/sh\n# norn-managed-file\nexec "$@"\n')
+        self.assertEqual(subprocess.run([stub, "echo", "a b"], capture_output=True, text=True).stdout, "a b\n")
+
+    def test_uninstall_looks_in_every_steam_folder_and_never_loses_norn_run(self):
+        stub = self.home + "/.local/bin/norn-run"
+        passthrough = '#!/bin/sh\n# norn-managed-file\nexec "$@"\n'
+        flat = "/.var/app/com.valvesoftware.Steam"
+        for root, name in (("/.steam/steam", "localconfig.vdf"), (flat + "/.local/share/Steam", "localconfig.vdf"),
+                           (flat + "/.steam/steam", "shortcuts.vdf"), ("/.steam/steam", "shortcuts.vdf")):
+            cfg = self.home + root + "/userdata/1/config/" + name
+            os.makedirs(os.path.dirname(cfg), exist_ok=True)
+            with open(cfg, "w") as f:
+                f.write("x/norn-run %command%")
+            self.assertEqual(self.sh("--user").returncode, 0)
+            self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
+            with open(stub) as f:
+                self.assertEqual(f.read(), passthrough, root + name)
+            os.unlink(cfg)
+        with open(cfg, "w") as f:
+            f.write("norn-run")
+        self.assertEqual(self.sh("--user").returncode, 0)
+        os.mkdir(stub + ".new")                             # the pass-through cannot be written
+        r = self.sh("--user", "uninstall")
+        self.assertNotEqual(r.returncode, 0)
+        with open(stub) as f:
+            self.assertIn("norn_launch.py", f.read())       # the old one, which falls back to the command
+        self.assertEqual(subprocess.run([stub, "echo", "ok"], capture_output=True, text=True).stdout, "ok\n")
+
     def test_icons_desktop_file_rename_and_upgrade(self):
         d = self.home + "/.local/share"
         old = d + "/applications/norn-gui.desktop"

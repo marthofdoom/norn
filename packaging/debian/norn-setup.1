@@ -14,9 +14,11 @@ norn\-setup \- turn Norn on or off after the package is installed
 Installing the package changes nothing about how the system behaves. As root, \fBnorn\-setup\fR \fIUSER\fR enables
 \fBnorn@UID.service\fR, writes /etc/sysctl.d/90\-norn.conf and /etc/gamemode.ini (only if absent or written by Norn);
 with \fB\-\-game\-mode\fR the core split and cache split are turned on in /etc/norn.conf. As the user,
-\fBnorn\-setup \-\-user\fR enables the watcher and copies the systemd drop-ins into ~/.config/systemd/user.
+\fBnorn\-setup \-\-user\fR enables the watcher, copies the systemd drop-ins into ~/.config/systemd/user and writes
+~/.local/bin/norn\-run, which the window's Launch page adds to Steam launch options.
 .PP
-\fB\-\-undo\fR reverses exactly this. Only files carrying the marker norn\-managed\-file are ever replaced or removed.
+\fB\-\-undo\fR reverses exactly this, except that norn\-run stays as a pass\-through while any Steam launch options
+name it. Only files carrying the marker norn\-managed\-file are ever replaced or removed.
 Removing the package does the root part of \fB\-\-undo\fR; run \fBnorn\-setup \-\-user \-\-undo\fR first for your own part.
 .SH SEE ALSO
 .BR norn (1)

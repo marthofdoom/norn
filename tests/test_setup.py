@@ -232,6 +232,11 @@ class RootPart(Base):
 
 
 class UserPart(Base):
+    def setUp(self):
+        super().setUp()
+        if self._testMethodName in ("test_setup_and_undo", "test_a_foreign_dropin_is_kept_unless_it_has_the_same_settings"):
+            self.program()
+
     def cfg(self, *parts):
         return os.path.join(self.home, ".config", "systemd", "user", *parts)
 
@@ -253,6 +258,86 @@ class UserPart(Base):
         self.assertFalse(os.path.exists(self.cfg("gaming.slice.d")))
         self.assertTrue(os.path.exists(self.cfg("app-.service.d", "mine.conf")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "autostart", "io.github.marthofdoom.norn.desktop")))
+
+    def program(self):
+        """The package's program files under the fake root, as dpkg puts them."""
+        lib = self.p("usr/libexec/norn")
+        os.makedirs(lib, exist_ok=True)
+        for n in os.listdir(os.path.join(_path.ROOT, "src")):
+            if n.endswith(".py"):
+                shutil.copy(os.path.join(_path.ROOT, "src", n), lib)
+        return lib
+
+    def game(self):
+        """Start a "game" through the stub, as a launch line does; (exit, output, went through the program)."""
+        r = subprocess.run([self.home + "/.local/bin/norn-run", "sh", "-c", 'echo "$1 ${NORN_RUN_ACTIVE:-no}"', "sh", "a b"],
+                           env=dict(os.environ, HOME=self.home, XDG_CACHE_HOME=self.tmp.name + "/cache",
+                                    NORN_LAUNCH_CONFIG=self.tmp.name + "/none.json"),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout[:4]), (0, "a b "), r.stderr)
+        return r.stdout.split()[-1] == "1"
+
+    def test_the_game_starts_through_upgrade_remove_and_purge(self):
+        lib = self.program()
+        self.assertEqual(self.sh("--user").returncode, 0)
+        stub = slurp(self.home + "/.local/bin/norn-run")
+        self.assertIn('norn_l="%s/norn_launch.py"' % lib, stub)
+        self.assertTrue(self.game())
+        with open(lib + "/norn_launch.py", "a") as f:                   # upgrade: a newer program, the same stub
+            f.write("\n# newer\n")
+        self.assertTrue(self.game())
+        os.rename(lib + "/norn_layout.py", lib + "/away")               # half unpacked
+        self.game()
+        os.rename(lib + "/away", lib + "/norn_layout.py")
+        with open(lib + "/norn_launch.py", "w") as f:                   # a broken upgrade
+            f.write("def (")
+        self.assertFalse(self.game())
+        self.program()
+        os.makedirs(lib + "/__pycache__", exist_ok=True)
+        for n in os.listdir(lib):                                       # remove: the files go, caches may stay
+            if n.endswith(".py"):
+                os.unlink(os.path.join(lib, n))
+        self.assertFalse(self.game())
+        shutil.rmtree(self.prefix)                                      # purge: nothing of the package is left
+        self.assertFalse(self.game())
+        self.assertEqual(slurp(self.home + "/.local/bin/norn-run"), stub)
+
+    def test_undo_keeps_a_passthrough_while_a_launch_line_names_norn_run(self):
+        self.program()
+        path = self.home + "/.local/bin/norn-run"
+        passthrough = '#!/bin/sh\n# %s\nexec "$@"\n' % MARK
+        flat = "/.var/app/com.valvesoftware.Steam/.local/share/Steam/userdata/1/config/shortcuts.vdf"
+        for name in ("/.local/share/Steam/userdata/1/config/localconfig.vdf", "/.steam/steam/userdata/1/config/localconfig.vdf",
+                     flat, "/.local/share/norn/launch-originals.json"):
+            self.assertEqual(self.sh("--user").returncode, 0)
+            os.makedirs(os.path.dirname(self.home + name), exist_ok=True)
+            with open(self.home + name, "w") as f:
+                f.write("x/norn-run %command%")
+            r = self.sh("--user", "--undo")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(slurp(path), passthrough, name)
+            self.assertFalse(self.game())
+            os.unlink(self.home + name)
+        self.assertEqual(self.sh("--user", "--undo").returncode, 0)     # nothing names it any more
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_foreign_norn_run_is_left_alone_and_the_stub_needs_the_program(self):
+        r = self.sh("--user")
+        self.assertEqual(r.returncode, 1)                               # no program installed: no stub
+        self.assertFalse(os.path.exists(self.home + "/.local/bin/norn-run"))
+        self.program()
+        os.makedirs(self.home + "/.local/bin", exist_ok=True)
+        with open(self.home + "/.local/bin/norn-run", "w") as f:
+            f.write("mine\n")
+        self.assertEqual(self.sh("--user").returncode, 1)
+        self.assertEqual(slurp(self.home + "/.local/bin/norn-run"), "mine\n")
+
+    def test_setup_and_install_sh_write_the_same_stub(self):
+        def block(path):
+            s = slurp(os.path.join(_path.ROOT, path))
+            s = s[s.index("{ printf '#!/bin/sh\\n# %s\\nnorn_p"):]
+            return [l.strip() for l in s[:s.index('> "$tmp"')].splitlines()]
+        self.assertEqual(block("install.sh"), block("packaging/norn-setup"))
 
     def test_a_foreign_dropin_is_kept_unless_it_has_the_same_settings(self):
         os.makedirs(self.cfg("gaming.slice.d"))

@@ -49,6 +49,14 @@ class Debian(unittest.TestCase):
             self.assertIn(dep, c)
         self.assertEqual(read("packaging/debian/source/format").strip(), "3.0 (quilt)")
 
+    def test_the_package_ships_no_file_that_launch_options_name(self):
+        rules = read("packaging/debian/rules")
+        self.assertNotIn("norn-run", rules)                             # norn-setup --user writes it, per user
+        self.assertIn("src/norn_*.py $(LIBEXEC)/", rules)
+        self.assertIn("/usr/libexec/$APP_ID", read("packaging/norn-setup"))
+        for f in ("norn.postinst", "norn.prerm", "norn.postrm"):
+            self.assertNotRegex(read("packaging/debian/" + f), r"norn-run|\$HOME|/home/", f)
+
     def test_maintainer_scripts_never_restart_dbus(self):
         for f in ("norn.postinst", "norn.prerm", "norn.postrm"):
             t = read("packaging/debian/" + f)
@@ -85,6 +93,17 @@ class Flatpak(unittest.TestCase):
         self.assertNotIn("--filesystem", t)
         self.assertNotIn("--device", t)
         self.assertIn("app-id: io.github.marthofdoom.norn", t)
+
+    def test_everything_reachable_from_the_window_is_installed(self):
+        t = read("packaging/flatpak/io.github.marthofdoom.norn.yml")
+        todo, seen = ["norn-gui"], set()
+        while todo:
+            name = todo.pop()
+            self.assertIn("src/%s.py" % name, t)
+            for a, b in re.findall(r"^\s*(?:import (norn_\w+)|from (norn_\w+) import)", read("src/%s.py" % name), re.M):
+                if (a or b) not in seen:
+                    seen.add(a or b)
+                    todo.append(a or b)
 
     def test_every_module_the_window_imports_is_installed(self):
         t = read("packaging/flatpak/io.github.marthofdoom.norn.yml")
@@ -136,6 +155,27 @@ class BuiltDeb(unittest.TestCase):
             self.assertEqual(self.first(n), "#!/usr/bin/python3 -I", n)
         for n in ("norn-gui.py", "norn-watch.py"):
             self.assertRegex(self.first(n), r"^#! ?/usr/bin/python3$", n)
+
+    def test_norn_run_from_the_package_and_after_its_removal(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            root = t + "/root"
+            subprocess.run(["dpkg-deb", "-x", os.environ["NORN_DEB"], root], check=True)
+            stubs = t + "/stubs"
+            os.makedirs(stubs)
+            with open(stubs + "/systemctl", "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(stubs + "/systemctl", 0o755)
+            env = dict(os.environ, HOME=t + "/home", ROOT_PREFIX=root, NORN_SHARE=root + "/usr/share/norn",
+                       PATH=stubs + ":" + os.environ["PATH"], XDG_CONFIG_HOME=t + "/home/.config",
+                       XDG_CACHE_HOME=t + "/cache")
+            r = subprocess.run([root + "/usr/bin/norn-setup", "--user"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            game = [t + "/home/.local/bin/norn-run", "sh", "-c", 'echo "${NORN_RUN_ACTIVE:-no}"']
+            run = lambda: subprocess.run(game, env=env, capture_output=True, text=True, timeout=30).stdout
+            self.assertEqual(run(), "1\n")
+            shutil.rmtree(root)
+            self.assertEqual(run(), "no\n")
 
     def test_every_program_is_the_trees_file_but_for_the_first_line(self):
         pairs = [("root/norn", "norn"), ("root/norn-control", "norn-control")] + \

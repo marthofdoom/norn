@@ -5,8 +5,9 @@
 #                                        sysctl file, /etc/gamemode.ini (only if absent or ours); --game-mode also turns the
 #                                        core split and cache split on in /etc/norn.conf
 #   sudo norn-setup --undo               undo the root part for every user: services, sysctl file, gamemode.ini, game mode lines
-#   norn-setup --user                    your own part (no sudo): the watcher service and the systemd drop-ins
-#   norn-setup --user --undo             undo it
+#   norn-setup --user                    your own part (no sudo): the watcher service, the systemd drop-ins and
+#                                        ~/.local/bin/norn-run, which Steam launch options name
+#   norn-setup --user --undo             undo it (norn-run stays as a pass-through while launch options name it)
 # Only files carrying MARK are ever replaced or removed; anything else is reported and left alone.
 # Test hooks: ROOT_PREFIX (prepended to /etc, /var and /usr; also lifts the root check), NORN_SHARE, PROC_SWAPS, DRM_DIR.
 set -uo pipefail
@@ -171,6 +172,44 @@ root_undo() {
 
 DROPINS="gaming.slice.d session.slice.d app-steam@.service.d app-.service.d"
 
+# write_runner FILE (text on stdin): replace FILE in one step, unless it exists and was not written by us. A game may be
+# starting through it at any moment.
+write_runner() {
+    local f=$1
+    if [ -e "$f" ] && ! grep -qs "$MARK" "$f"; then
+        cat >/dev/null; warn "$f exists and was not written by $APP_NAME; skipped"; SKIPPED+=("$f"); return 1
+    fi
+    mkdir -p "$(dirname "$f")" && cat > "$f.new" && chmod 755 "$f.new" && mv -f "$f.new" "$f" && return 0
+    rm -f "$f.new"; fail "write $f"; return 1
+}
+
+# The launch stub belongs to the user, not to the package: launch options name it, so it has to survive the package's removal.
+# It runs the game unchanged whenever the program behind it is missing or broken. Same text as install.sh writes; its
+# interface (--check, --sigign) is permanent, see docs/PACKAGING.md.
+install_runner() {
+    local bin=${HOME:?}/.local/bin lib=$RP/usr/libexec/$APP_ID tmp
+    [ -f "$lib/norn_launch.py" ] || { fail "find $lib/norn_launch.py"; return 1; }
+    tmp=$(mktemp) || { fail "mktemp"; return 1; }
+    { printf '#!/bin/sh\n# %s\nnorn_p=/usr/bin/python3 norn_l="%s/norn_launch.py" norn_s=0\n' "$MARK" "$lib"
+      printf 'while read -r norn_k norn_v; do [ "$norn_k" = SigIgn: ] && norn_s=$norn_v; done </proc/$$/status\n'
+      printf '"$norn_p" -I -B "$norn_l" --check >/dev/null 2>&1 && exec "$norn_p" -I -B "$norn_l" --sigign "$norn_s" "$@"\n'
+      printf 'exec "$@"\n'; } > "$tmp"
+    write_runner "$bin/norn-run" < "$tmp" && note "installed $bin/norn-run"
+    rm -f "$tmp"
+}
+
+# While any Steam launch options name norn-run it becomes a pass-through; otherwise it is removed.
+remove_runner() {
+    local f=${HOME:?}/.local/bin/norn-run data=${XDG_DATA_HOME:-${HOME:?}/.local/share} flat=${HOME:?}/.var/app/com.valvesoftware.Steam root
+    local -a look=("$data/$APP_ID/launch-originals.json" "$HOME/.local/share/$APP_ID/launch-originals.json")
+    for root in "$HOME/.local/share/Steam" "$data/Steam" "$HOME/.steam/steam" "$flat/.local/share/Steam" "$flat/.steam/steam"; do
+        look+=("$root"/userdata/*/config/localconfig.vdf "$root"/userdata/*/config/shortcuts.vdf)
+    done
+    grep -qs norn-run "${look[@]}" || { remove_file "$f"; return 0; }
+    printf '#!/bin/sh\n# %s\nexec "$@"\n' "$MARK" | write_runner "$f" \
+        && note "kept $f as a pass-through: some Steam launch options still name it"
+}
+
 user_setup() {
     [ "$EUID" != 0 ] || die "run --user as your normal user, without sudo"
     local cfg=${XDG_CONFIG_HOME:-${HOME:?}/.config}/systemd/user d f found
@@ -178,6 +217,7 @@ user_setup() {
     for d in $DROPINS; do
         for f in "$SHARE/user/$d"/*.conf; do put_file "$f" "$cfg/$d/$(basename "$f")" 644 dropin; done
     done
+    install_runner
     run "daemon-reload" systemctl --user daemon-reload \
         && run "enable watcher" systemctl --user enable "$APP_ID-watch.service" \
         && run "restart watcher" systemctl --user restart "$APP_ID-watch.service"
@@ -196,6 +236,7 @@ user_undo() {
         for f in "$SHARE/user/$d"/*.conf; do remove_file "$cfg/$d/$(basename "$f")"; done
         rmdir "${cfg:?}/${d:?}" 2>/dev/null
     done
+    remove_runner
     f=${XDG_CONFIG_HOME:-${HOME:?}/.config}/autostart/io.github.marthofdoom.norn.desktop         # "Start in the tray at login"
     [ -e "$f" ] && [ ! -L "$f" ] && grep -qs "$MARK" "$f" && rm -f "$f" && note "removed $f"
     run "daemon-reload" systemctl --user daemon-reload

@@ -16,6 +16,7 @@ import norn_cache  # noqa: E402
 import norn_common as gp  # noqa: E402
 import norn_data  # noqa: E402
 import norn_health  # noqa: E402
+import norn_launch_page  # noqa: E402
 import norn_portal  # noqa: E402
 import norn_switches  # noqa: E402
 import norn_ui  # noqa: E402
@@ -373,7 +374,10 @@ class Win(QMainWindow):
         tabs.addTab(self.build_health(), "Health")
         self.tabs = tabs
         tabs.addTab(self.build_cache(), "Cache")
+        self.launch_page = norn_launch_page.LaunchPage(flatpak=self.flatpak)
+        tabs.addTab(self.launch_page, "Launch")
         tabs.currentChanged.connect(lambda *_: self.cache_tab_changed())
+        tabs.currentChanged.connect(lambda *_: self.launch_tab_changed())
         box = QVBoxLayout(central)
         box.addWidget(self.build_game_mode())
         self.status = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -489,6 +493,11 @@ class Win(QMainWindow):
         lay.addWidget(self.l3_label)
         self.render_l3()
         return w
+
+    def launch_tab_changed(self):
+        """Steam's files are read only when the Launch page is opened."""
+        if self.tabs.currentWidget() is self.launch_page:
+            self.launch_page.reload()
 
     def cache_showing(self):
         return self.isVisible() and self.tabs.currentWidget() is self.tabs.widget(2)
@@ -971,13 +980,14 @@ class Win(QMainWindow):
             self.quit_app()
 
     def all_threads(self):
-        return (self.thread, self.hthread, self.cthread, self.sthread, self.cthread2)
+        return (self.thread, self.hthread, self.cthread, self.sthread, self.cthread2, self.launch_page.thread)
 
     def stop_threads(self, wait_ms):
         """Stop taking results and end the worker threads. True if they all ended within wait_ms each."""
         for sig, slot in ((self.worker.ready, self.apply), (self.worker.light_ready, self.apply_light),
                           (self.hworker.ready, self.apply_health), (self.cworker.ready, self.apply_control),
-                          (self.sworker.done, self.set_done), (self.cworker2.ready, self.apply_cache)):
+                          (self.sworker.done, self.set_done), (self.cworker2.ready, self.apply_cache),
+                          (self.launch_page.jobs.done, self.launch_page.job_done)):
             try:
                 sig.disconnect(slot)
             except TypeError:

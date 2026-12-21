@@ -47,6 +47,17 @@ In Norse myth the Norns decide what each being is given. This one decides which 
   governor and disk schedulers as information only. An Attention row can be ticked "Intentional" (saved in
   `~/.config/norn/health.json`) and then shows as "OK (intentional)". Norn never changes these settings.
 
+## Launch options
+
+The **Launch** page (or `norn-options list`) shows each game's Steam launch options and the line that adds `norn-run`
+to them. Nothing is written until you click Apply, only while Steam is closed, with a backup and a Restore button.
+Non-Steam shortcuts and Flatpak Steam are shown but not written. `norn-run` is set up by `norn-setup --user` (package)
+or `./install.sh --user`; `norn-options` comes with `install.sh` only.
+
+`norn-run %command%` applies a game's core layout (all threads by default) and, if switched on, records its frame
+rate. It starts the game unchanged if anything goes wrong. The Health page reports BORE, NTsync and, for running
+games, what is actually in effect. Rules and sources: [docs/LAUNCH-RULES.md](docs/LAUNCH-RULES.md).
+
 ## Requirements
 
 Linux with systemd and cgroup v2, Steam, GameMode (`gamemoded`), Python 3, `python3-dbus`, `python3-gi`,
@@ -77,7 +88,7 @@ priority, memory protection and window work without it (only the GameMode regist
 sudo apt install ./norn_0.1.0-1_all.deb
 sudo norn-setup YOURNAME                # enables norn@UID, writes the sysctl file and /etc/gamemode.ini (only if absent or ours)
 sudo norn-setup YOURNAME --game-mode    # the same, and turns the core split and cache split on in /etc/norn.conf
-norn-setup --user                       # as yourself: the watcher service and the systemd drop-ins (copied, marked)
+norn-setup --user                       # as yourself: the watcher service, the systemd drop-ins and ~/.local/bin/norn-run
 ```
 
 Setup is a command and not a systemd preset because a preset can only enable units, cannot install the per-user drop-ins and
@@ -85,7 +96,8 @@ is applied silently by `preset-all`; a command is explicit, reports what it did 
 a file it did not write (it names it and exits non-zero). `sudo norn-setup --undo` and `norn-setup --user --undo` reverse it
 exactly: services disabled, marked files removed, the game mode lines in `/etc/norn.conf` put back to off. Removing the package
 runs the root undo; purging also removes `/etc/norn.conf` and the `/var/lib/norn/*.switches` files that match the strict
-format. Run `norn-setup --user --undo` before removing the package (a package cannot clean your home directory). Your
+format. Run `norn-setup --user --undo` before removing the package (a package cannot clean your home directory; if you
+do not, `~/.local/bin/norn-run` stays and simply starts your games unchanged). Your
 companion list and other settings in `~/.config/norn` are always kept.
 
 `norn-setup --game-mode` edits `/etc/norn.conf`, which is a conffile: a later upgrade of the package that changes the shipped file makes `apt` ask whether to keep your version (keep it, and look at the new shipped file in `/usr/share/norn/norn.conf` for new keys); an upgrade that does not change it asks nothing.
@@ -122,7 +134,8 @@ methods, plus two narrow writes: the companion list, and the cache settings or f
 them), and the switches still go to `io.github.marthofdoom.norn.Control` on the system bus. Permissions: Wayland and X11
 fallback, IPC, and talking to the tray watcher and the notification service (the Watch name needs no entry: an app may talk to
 every name under its own id). "Choose executable" uses only the file name from the portal, and "Start in the tray at login"
-uses the Background portal. Not available in the Flatpak: marking Health rows "Intentional".
+uses the Background portal. Not available in the Flatpak: marking Health rows "Intentional", and the Launch tab, which
+says it needs the installed version (the sandbox cannot see Steam's settings).
 
 Security note for the Flatpak: any program that is allowed to talk to the watcher's `io.github.marthofdoom.norn.Watch` service on
 your session bus can read the game list and the process list and can change the companion list and the cache settings. The
@@ -314,6 +327,10 @@ Only files the installer wrote are removed (including a marked `/etc/norn.conf`,
 `/var/lib/norn/<uid>.switches` files that match the strict format; D-Bus is reloaded, not restarted). Your companion list (`~/.config/norn/companions.json`)
 is kept, and so is everything else in `~/.config/norn` (the health marks, the launcher list, the window and cache settings). What the cache learned
 (`~/.local/state/norn/cache`) is kept too; delete that folder by hand to remove it. The reclaim and swap settings return to normal at the next boot.
+
+If any Steam launch options still name `norn-run`, the user uninstall leaves a pass-through script in its place so
+those games still start; `norn-setup --user --undo` does the same. Use **Restore all** on the Launch page first to remove
+it completely.
 
 ## Limits
 
