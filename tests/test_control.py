@@ -418,6 +418,22 @@ class OnBus(unittest.TestCase):
         self.bus.status_file(age=5)
         self.assertEqual(self.status()["helper"], "ok")
 
+    def test_the_l3_numbers_are_passed_on_but_only_plain_whitelisted_ones(self):
+        feats = {k: {"configured": False, "supported": True, "applied": True, "reason": "", "switch": None}
+                 for k in ("core_split", "cache_split", "pause")}
+        l3 = {"mode": "auto", "ways_total": 16, "ways_background": 3, "game_occupancy_mib": 100, "background_share_mib": 8,
+              "game_bandwidth_mib_s": -5, "ways_min": "1", "ways_max": True, "note": "x" * 500, "evil": 1,
+              "background_occupancy_mib": 1 << 50}
+        self.bus.status_file(text=json.dumps({"version": 1, "uid": UID, "conf": "ok", "game_active": True, "features": feats, "l3": l3}))
+        got = self.status()["l3"]
+        self.assertEqual(got, {"mode": "auto", "ways_total": 16, "ways_background": 3, "game_occupancy_mib": 100,
+                               "background_share_mib": 8, "note": "x" * 120})
+        self.bus.status_file(text=json.dumps({"version": 1, "uid": UID, "conf": "ok", "game_active": True, "features": feats,
+                                              "l3": "no"}))
+        self.assertEqual(self.status()["l3"], {})
+        self.bus.status_file(age=300)
+        self.assertEqual(self.status()["l3"], {})
+
     def test_status_has_the_stored_switch_and_a_pending_flag(self):
         self.bus.write("polkit", "yes")
         self.bus.status_file({"pause": {"configured": True, "switch": None}})

@@ -25,6 +25,8 @@ fail() { FAILED+=("$1"); warn "failed: $1"; }
 
 # run NAME CMD...: run a step; record it by name if it fails.
 run() { local n=$1; shift; "$@" || { fail "$n"; return 1; }; }
+# polkit is reloaded only when it is running (a stopped one reads the files when it starts)
+reload_polkit() { systemctl is-active --quiet polkit.service || return 0; run "reload polkit" systemctl reload polkit.service; }
 
 APP_REV=io.github.marthofdoom.norn   # app id: desktop file and icon names
 ICONS="$APP_REV $APP_REV-tray-dark $APP_REV-tray-light"
@@ -163,7 +165,7 @@ root_install() {
         reload_units && run "stop $APP_ID-control" systemctl stop "$APP_ID-control.service"
         run "reload dbus" systemctl reload dbus.service                    # never a restart
         # polkitd does not see an actions directory created after it started
-        [ "$pol_ok" = 0 ] || run "reload polkit" systemctl reload polkit.service
+        [ "$pol_ok" = 0 ] || reload_polkit
     fi
     tmp=$(mktemp) || { fail "mktemp"; tmp=; }
     if [ -n "$tmp" ]; then
@@ -226,7 +228,7 @@ root_uninstall() {
     remove_file "$etc/norn.conf"
     run "daemon-reload" systemctl daemon-reload
     run "reload dbus" systemctl reload dbus.service
-    run "reload polkit" systemctl reload polkit.service
+    reload_polkit
     systemctl stop "$APP_ID-control.service" 2>/dev/null          # after the reloads; then its switches are removed
     remove_switches
     finish "$APP_NAME: removed. Swap and reclaim settings revert at the next boot."

@@ -191,6 +191,28 @@ def read_status(uid):
     return d, max(time.time() - st.st_mtime, 0.0), ""
 
 
+L3_KEYS = ("ways_total", "ways_background", "ways_default", "ways_min", "ways_max", "other_occupancy_mib")
+L3_MON = ("occupancy_mib", "share_mib", "bandwidth_mib_s")
+
+
+def l3_numbers(d):
+    """The helper's numbers for the L3 split, only whitelisted keys and only plain non-negative integers (and the
+    short mode and note texts); anything else is dropped."""
+    if not isinstance(d, dict):
+        return {}
+    out = {}
+    num = lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1 << 40
+    keys = list(L3_KEYS) + [g + "_" + m for g in ("game", "background") for m in L3_MON]
+    for k in keys:
+        if num(d.get(k)):
+            out[k] = d[k]
+    if d.get("mode") in ("auto", "fixed"):
+        out["mode"] = d["mode"]
+    if isinstance(d.get("note"), str):
+        out["note"] = d["note"][:120]
+    return out
+
+
 def build_status(uid):
     sw, sw_err = read_switches(uid)
     st, age, err = read_status(uid)
@@ -212,7 +234,8 @@ def build_status(uid):
         f["pending"] = helper == "ok" and stored != f["switch"]
         feats[name] = f
     return {"uid": uid, "helper": helper, "conf": str(st.get("conf", ""))[:200] if st else "",
-            "game_active": bool(st.get("game_active")) if st else False, "switches_error": sw_err, "features": feats}
+            "game_active": bool(st.get("game_active")) if st else False, "switches_error": sw_err, "features": feats,
+            "l3": l3_numbers(st.get("l3")) if helper == "ok" else {}}
 
 
 # ---- the service ---------------------------------------------------------------------------------

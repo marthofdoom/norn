@@ -7,7 +7,8 @@ no more, otherwise the surplus would also protect browsers, builds etc.
 Optional game mode (only with a valid root-owned /etc/norn.conf): while a game is active it can keep
 background groups on a few CPUs, hold them to a small part of the L3 cache (resctrl) and freeze chosen
 units. All of it is undone when the game ends, on TERM, at start (after a crash) and by --reset.
-Without /etc/norn.conf every game mode feature is off.
+Without /etc/norn.conf every game mode feature is off. With BACKGROUND_CACHE_WAYS=auto the background share of the L3
+adapts between 1/16 and 1/4 of the ways from the occupancy counters of resctrl; a number keeps it fixed.
 
 Usage: norn UID           run until stopped (the systemd template passes the UID)
        norn --reset UID   put back everything this helper writes, then exit (ExecStopPost)
@@ -22,7 +23,9 @@ Test hooks: SWITCH_DIR (default /var/lib/norn), STATUS_REFRESH (seconds between 
             SYS (default /sys), RESCTRL (default /sys/fs/resctrl), RESCTRL_FAKE (rmdir may remove files),
             MOUNT_CMD / UMOUNT_CMD (default "mount -t resctrl resctrl" / "umount"; the mount point is appended),
             EMPTY_CPUSET_FAILS (an empty cpuset.cpus write fails with ENOSPC, as on some kernels),
-            SYSTEMCTL (default systemctl; asked for AllowedCPUs of system slices before clearing a stray cpuset).
+            SYSTEMCTL (default systemctl; asked for AllowedCPUs of system slices before clearing a stray cpuset),
+            L3_UP_S / L3_DOWN_S / L3_STEP_S (seconds of low occupancy before background gets a way, of high occupancy before it
+            gives one back, and the least time between two steps; default 60 / 10 / 30).
 Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when those groups don't exist.
 """
 import errno
@@ -71,6 +74,20 @@ MIN_OUTSIDE = 4            # a core split must leave at least this many CPUs for
 GROUPS = ("norn-game", "norn-background")
 RESERVED = {"info", "mon_groups", "mon_data"}      # resctrl directories that are not control groups
 
+
+def envfloat(name, default):
+    try:
+        return float(E.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+ADAPT_UP, ADAPT_DOWN, ADAPT_STEP = envfloat("L3_UP_S", 60), envfloat("L3_DOWN_S", 10), envfloat("L3_STEP_S", 30)
+ADAPT_GRACE = envfloat("L3_GRACE_S", 180)   # after the split is made the background may not grow for this long (a game starting up)
+OCC_LOW, OCC_HIGH = 0.70, 0.85      # the game's occupancy as a part of its exclusive share: below, background may grow
+OCC_IDLE = 0.60                     # background grows only while all three groups together fill less than this of the cache
+MAX_BAD = 5                         # unreadable monitoring reads in a row before the split stays at its default
+
 GAMER_UID = ""
 CG_USER = CG_USERCG = GAMING = STATE = ""
 PARENTS = []
@@ -78,7 +95,13 @@ GUESTS = [CG + "/qemu.slice", CG + "/lxc"]
 warned = set()
 S = {}                      # persistent state, see load_state
 l3_failed = False           # an L3 attempt failed during this game; not retried until the next one
-R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "status_at": 0.0, "plan": None}
+R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "status_at": 0.0, "plan": None,
+     "l3_retry": False,     # a teardown after a settings change failed: retried every pass before the split is rebuilt
+     "ad": None}            # the adaptive L3 split of this game, see adapt_setup
+
+
+def mono():
+    return time.monotonic()
 
 
 def log(msg):
@@ -643,9 +666,13 @@ def l3_teardown():
     if S["l3"].get("mounted") and resctrl_mounted():
         if foreign_groups():
             log("resctrl has other control groups now; removed ours and left it mounted")
-        else:
-            run(UMOUNT_CMD)
+        elif not run(UMOUNT_CMD) and resctrl_mounted():
+            log_once("could not unmount resctrl; will retry")
+            S["l3"] = {"mounted": True}         # still ours to unmount: the record stays
+            save_state()
+            return
     S["l3"] = {}
+    R["ad"] = None
     save_state()
 
 
@@ -738,11 +765,161 @@ def l3_create(conf, cpus):
         l3_undo(str(e))
         return False
     log("L3 split: background gets %d of %d ways" % (n, bin(cbm).count("1")))
+    adapt_setup(conf, n, bin(cbm).count("1"), min_bits, doms, cpus)
     return True
 
 
+# ---- adaptive L3 split: background ways follow how much of its share the game really uses -----------------
+
+def parse_size(text):
+    """'32768K' / '32M' / '1G' / bytes from sysfs cache size -> bytes, or None."""
+    m = re.fullmatch(r"([0-9]+)\s*([KMG]?)B?", (text or "").strip(), re.I)
+    return int(m.group(1)) * {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}[m.group(2).upper()] if m else None
+
+
+def l3_bytes(cpus, ndom):
+    """Total L3 size in bytes (one cache's size from sysfs times the number of domains), or None."""
+    for c in sorted(cpus or ()):
+        base = "%s/devices/system/cpu/cpu%d/cache" % (SYS, c)
+        try:
+            idxs = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for idx in idxs:
+            if rd("%s/%s/level" % (base, idx)) == "3":
+                one = parse_size(rd("%s/%s/size" % (base, idx)))
+                return one * ndom if one else None
+    return None
+
+
+def mon_read(group, name):
+    """One monitoring counter of a group summed over its L3 domains; None when a file is missing or a domain says
+    Unavailable or Error."""
+    base = "%s%s/mon_data" % (RESCTRL, "/" + group if group else "")        # "" is the default group
+    try:
+        doms = sorted(e for e in os.listdir(base) if e.startswith("mon_L3_"))
+    except OSError:
+        return None
+    total = 0
+    for d in doms:
+        v = rd("%s/%s/%s" % (base, d, name))
+        if v is None or not v.isdigit():
+            return None
+        total += int(v)
+    return total if doms else None
+
+
+def adapt_setup(conf, n, total, min_bits, doms, cpus):
+    """Start the monitoring record for this game's split. The ways start at today's default n. Only with
+    BACKGROUND_CACHE_WAYS=auto does it move between 1/16 and 1/4 of the ways; a number only gets its counters shown."""
+    lo = max(total // 16, min_bits, 1)
+    hi = min(max(total // 4, n, lo), total - 1)
+    a = {"n": n, "default": n, "lo": min(lo, n), "hi": hi, "total": total, "doms": doms, "size": None,
+         "adapt": conf["ways"] == "auto", "off": "", "last_change": None, "low_since": None, "high_since": None,
+         "bad": 0, "prev": {}, "occ": {}, "bw": {}, "start": mono(), "rest": None}
+    R["ad"] = a
+    feats = rd(RESCTRL + "/info/L3_MON/mon_features") or ""
+    if "llc_occupancy" not in feats.split():
+        a["off"] = "this CPU or kernel has no L3 occupancy monitoring"
+    else:
+        a["size"] = l3_bytes(cpus, len(doms))
+        if not a["size"]:
+            a["off"] = "the L3 size cannot be read from sysfs"
+    if not a["off"] and a["adapt"] and len(doms) > 1:
+        a["off"] = "this CPU has %d separate L3 caches; adapting is only done for one" % len(doms)
+    if a["off"] and a["adapt"]:
+        log_once("L3 split stays at its default of %d ways: %s" % (n, a["off"]))
+
+
+def adapt_off(a, why):
+    """Give up adapting: back to the default, said once. The monitoring numbers stay out of the status."""
+    a["off"] = why
+    a["occ"], a["bw"], a["prev"] = {}, {}, {}
+    if a["adapt"]:
+        log_once("L3 split stays at its default of %d ways: %s" % (a["default"], why))
+        if a["n"] != a["default"]:
+            adapt_apply(a, a["default"], "back to the default")
+
+
+def write_bg_mask(a, n):
+    """One write of the background mask (the game group never changes). True if the file took it."""
+    try:
+        with open(RESCTRL + "/norn-background/schemata", "w") as f:
+            f.write("L3:" + ";".join("%s=%x" % (d, (1 << n) - 1) for d in a["doms"]) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def adapt_apply(a, new_n, why):
+    """Change the background mask to new_n ways. A refused write leaves the old mask in place; if even putting the old
+    one back fails, the whole split is torn down (both groups gone: everything runs on the full cache)."""
+    old = a["n"]
+    if write_bg_mask(a, new_n):
+        a["n"] = new_n
+        a["last_change"] = mono()
+        a["low_since"] = a["high_since"] = None
+        return True
+    log_once("L3 split: could not change background from %d to %d ways" % (old, new_n))
+    if not write_bg_mask(a, old):
+        l3_undo("the background mask could not be written")
+    return False
+
+
+def mib(v):
+    return "%.0f MiB" % (v / 2**20) if v is not None else "?"
+
+
+def adapt_tick():
+    """Read the counters of both groups and move the background by at most one way per ADAPT_STEP seconds."""
+    a = R["ad"]
+    if a is None or a["off"]:
+        return
+    now = mono()
+    occ = {g: mon_read(g, "llc_occupancy") for g in GROUPS}
+    if None in occ.values():
+        a["bad"] += 1
+        if a["bad"] >= MAX_BAD:
+            adapt_off(a, "the occupancy counters were unreadable %d times in a row" % a["bad"])
+        return
+    a["bad"] = 0
+    a["occ"] = occ
+    a["rest"] = mon_read("", "llc_occupancy")      # everything outside both groups; None when this kernel hides it
+    for g in GROUPS:            # bandwidth from the cumulative byte counter
+        cur = mon_read(g, "mbm_total_bytes")
+        prev = a["prev"].get(g)
+        a["bw"][g] = None
+        if cur is not None:
+            if prev and now > prev[0] and cur >= prev[1]:
+                a["bw"][g] = (cur - prev[1]) / (now - prev[0])
+            a["prev"][g] = (now, cur)
+    if not a["adapt"]:
+        return
+    share = a["size"] * (a["total"] - a["n"]) / a["total"]
+    ratio = occ["norn-game"] / share
+    idle = a["rest"] is not None and (occ["norn-game"] + occ["norn-background"] + a["rest"]) < OCC_IDLE * a["size"]
+    a["low_since"] = (a["low_since"] if a["low_since"] is not None else now) if ratio < OCC_LOW and idle else None
+    a["high_since"] = (a["high_since"] if a["high_since"] is not None else now) if ratio > OCC_HIGH else None
+    if a["last_change"] is not None and now - a["last_change"] < ADAPT_STEP:
+        return
+    new = why = None
+    if a["high_since"] is not None and now - a["high_since"] >= ADAPT_DOWN and a["n"] > a["lo"]:
+        new, why = a["n"] - 1, "the game used %d%% of its share for %d s" % (ratio * 100, now - a["high_since"])
+    elif a["low_since"] is not None and now - a["low_since"] >= ADAPT_UP and a["n"] < a["hi"] \
+            and now - a["start"] >= ADAPT_GRACE:
+        new, why = a["n"] + 1, "the game used %d%% of its share for %d s" % (ratio * 100, now - a["low_since"])
+    if new is not None:
+        old = a["n"]
+        bw = a["bw"].get("norn-game")
+        if adapt_apply(a, new, why):
+            log("L3 split: background %d -> %d of %d ways (%s; game occupancy %s of %s, background occupancy %s, "
+                "game bandwidth %s)" % (old, new, a["total"], why, mib(occ["norn-game"]), mib(share),
+                                         mib(occ["norn-background"]),
+                                         "%s/s" % mib(bw) if bw is not None else "unknown"))
+
+
 def l3_tick(conf, cpus):
-    if l3_failed:
+    if l3_failed or R["l3_retry"]:
         return
     if not S["l3"].get("active") and not l3_create(conf, cpus):
         return
@@ -765,6 +942,7 @@ def l3_tick(conf, cpus):
                         os.close(fd)
                 except OSError:
                     pass              # the thread vanished, or the kernel refused this one
+    adapt_tick()
 
 
 # ---- restore (the one path for game end, TERM, --reset and start) -----------------------------------
@@ -856,13 +1034,15 @@ def build_status(conf, active):
             "reason": "" if cpus is not None else core_why, "switch": seen("CORE_SPLIT")}
     if cpus is not None and conf["core_split"] and not core["applied"]:
         core["reason"] = "no game running" if not active else "nothing to move"
-    cache = {"configured": conf["cache_split"], "supported": cache_ok, "applied": bool(S["l3"].get("active")),
+    cache = {"configured": conf["cache_split"], "supported": cache_ok, "applied": bool(S["l3"].get("active")) and not R["l3_retry"],
              "reason": "" if cache_ok else cache_why, "switch": seen("CACHE_SPLIT")}
     if cache_ok and conf["cache_split"] and not cache["applied"]:
         if not conf["core_split"]:
             cache["reason"] = "needs the core split"
         elif cpus is None:
             cache["reason"] = "needs a working core split"
+        elif R["l3_retry"]:
+            cache["reason"] = "still undoing the previous split"
         elif l3_failed:
             cache["reason"] = "failed during this game (see the log)"
         else:
@@ -876,8 +1056,30 @@ def build_status(conf, active):
     if raw["off"]:
         for f in feats.values():
             f.update(configured=False, supported=False, applied=False, reason=raw["off"])
-    return {"version": 1, "uid": int(GAMER_UID), "pid": os.getpid(), "game_active": active,
-            "conf": raw["off"] or "ok", "features": feats}
+    out = {"version": 1, "uid": int(GAMER_UID), "pid": os.getpid(), "game_active": active,
+           "conf": raw["off"] or "ok", "features": feats}
+    if cache["applied"] and R["ad"] is not None:
+        out["l3"] = l3_status(R["ad"])
+    return out
+
+
+def l3_status(a):
+    """The split in numbers for the window: ways, and (where the counters work) occupancy, share and bandwidth of
+    both groups, rounded so the file does not change on every pass."""
+    d = {"mode": "auto" if a["adapt"] else "fixed", "ways_total": a["total"], "ways_background": a["n"],
+         "ways_default": a["default"], "ways_min": a["lo"], "ways_max": a["hi"], "note": a["off"][:120]}
+    if a["occ"] and a["size"]:
+        mb = 1 << 20
+        shares = {"norn-game": a["size"] * (a["total"] - a["n"]) / a["total"],
+                  "norn-background": a["size"] * a["n"] / a["total"]}
+        for g, key in (("norn-game", "game"), ("norn-background", "background")):
+            d[key + "_occupancy_mib"] = a["occ"][g] // mb
+            d[key + "_share_mib"] = int(shares[g] // mb)
+            if a["bw"].get(g) is not None:
+                d[key + "_bandwidth_mib_s"] = int(a["bw"][g] // mb)
+        if a["rest"] is not None:
+            d["other_occupancy_mib"] = a["rest"] // mb
+    return d
 
 
 def write_status(conf, active):
@@ -925,8 +1127,9 @@ def reconcile(conf, cpus):
         step(lambda: core_split_restore(stale))
     sig, old = (conf["cache_split"], conf["ways"], want), R["l3sig"]
     R["l3sig"] = sig
-    if S["l3"] and (not conf["cache_split"] or not cpus or (old is not None and old != sig)):
+    if S["l3"] and (not conf["cache_split"] or not cpus or R["l3_retry"] or (old is not None and old != sig)):
         step(l3_teardown)
+        R["l3_retry"] = bool(S["l3"])       # a failed teardown is retried every pass, before the split is rebuilt
         l3_failed = False
     elif l3_failed and old is not None and old != sig:
         l3_failed = False                   # the setting changed: one more try
@@ -978,6 +1181,7 @@ def tick(total):
 
     if not active:
         R["l3sig"] = None
+        R["l3_retry"] = False
         if S["frozen"] or S["cpuset"] or S["l3"] or l3_failed:
             restore_game()
         write_status(conf, False)

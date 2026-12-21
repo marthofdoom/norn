@@ -16,7 +16,7 @@ SET_TIMEOUT = 130           # seconds; a password prompt may be open (the servic
 
 
 class ControlError(Exception):
-    """kind: missing (service not installed), refused (not set up for this user), denied, busy or failed."""
+    """kind: missing (service not installed), refused (not set up for this user), denied, busy, tryagain or failed."""
 
     def __init__(self, kind, text):
         super().__init__(text)
@@ -31,6 +31,8 @@ def classify(name, message):
         return ControlError("refused", "Norn's root service is not enabled for your user")
     if name.endswith(".Error.NotAuthorized"):
         return ControlError("denied", "Not authorised")
+    if name.endswith(".Error.TryAgain"):
+        return ControlError("tryagain", "A change was just stored; try again in a second")
     if name.endswith(".Error.Busy"):
         return ControlError("busy", "Another change is waiting for authorisation")
     lines = (message or name or "").strip().splitlines()

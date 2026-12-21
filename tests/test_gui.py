@@ -184,6 +184,51 @@ class Gui(Fixture, unittest.TestCase):
         pump(3500)
         self.assertEqual(quits, [1])
 
+    def test_try_again_is_retried_once_after_a_second_and_stays_pending(self):
+        class Quick(FakeControl):
+            def set(self, name, on):
+                self.sets.append((name, on, time.monotonic()))
+                if len(self.sets) <= self.refuse:
+                    raise sw.ControlError("tryagain", "a change was just stored; try again in a second")
+                f = self.st["features"][name]
+                f.update(configured=on, stored="on" if on else "off", switch="on" if on else "off")
+        self.assertEqual(self.gui.TRY_AGAIN_MS, 1000)
+        ctl = Quick(gm_status(pause=feature(supported=True)))
+        ctl.refuse = 1
+        w = self.gui.Win(Fake(), None, ctl)
+        w.sworker.retry_ms = 150
+        w.show()
+        pump(200)
+        w.on_gm_clicked("pause", True)
+        self.assertTrue(wait_until(lambda: len(ctl.sets) >= 1))
+        self.assertIn("pause", w.gm_pending)                          # still waiting while the retry is due
+        self.assertEqual(w.gm_msg.text(), "")
+        self.assertTrue(wait_until(lambda: len(ctl.sets) == 2))
+        self.assertGreaterEqual(ctl.sets[1][2] - ctl.sets[0][2], 0.14)
+        self.assertTrue(wait_until(lambda: "pause" not in w.gm_pending and w.gm_boxes["pause"].isChecked()))
+        self.assertEqual(w.gm_msg.text(), "")
+        w.close()
+
+    def test_a_second_try_again_is_shown_as_a_message_and_not_retried_again(self):
+        class Always(FakeControl):
+            def set(self, name, on):
+                self.sets.append((name, on))
+                raise sw.ControlError("tryagain", "a change was just stored; try again in a second")
+        ctl = Always(gm_status(pause=feature(supported=True)))
+        w = self.gui.Win(Fake(), None, ctl)
+        w.sworker.retry_ms = 50
+        w.show()
+        pump(200)
+        w.on_gm_clicked("pause", True)
+        self.assertTrue(wait_until(lambda: "try again" in w.gm_msg.text()))
+        self.assertEqual(len(ctl.sets), 2)                            # one try and exactly one retry
+        self.assertNotIn("pause", w.gm_pending)
+        w.close()
+
+    def test_try_again_is_classified_on_its_own(self):
+        e = sw.classify("io.github.marthofdoom.norn.Control.Error.TryAgain", "try again in a second")
+        self.assertEqual(e.kind, "tryagain")
+
     def test_health_tab_is_collected_once_at_start_and_on_demand(self):
         w = self.gui.Win(Fake())
         w.show()

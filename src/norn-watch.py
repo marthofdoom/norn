@@ -6,9 +6,11 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import norn_cache
 import norn_common as gp
 
 INTERVAL = 3
@@ -42,6 +44,28 @@ class Watcher:
         self.eligible = {}      # reaper key -> True if an active game process of its tree is in gaming.slice
         self.signal = signal_file if signal_file is not None else gp.signal_path()
         self.signalled = False
+        self.cache = norn_cache.CacheManager(dry, self.adopt)
+
+    def adopt(self, pid):
+        """Move a cache child process into gaming.slice so the pages it reads are charged there. The D-Bus call can take
+        seconds, so it runs in its own thread: the main loop (and the game-active signal) never waits for it."""
+        threading.Thread(target=self.adopt_now, args=(pid,), daemon=True, name="adopt-%d" % pid).start()
+
+    def adopt_now(self, pid):
+        import dbus
+        unit = "norn-cache-%d.scope" % pid
+        try:
+            props = dbus.Array([("PIDs", dbus.Array([dbus.UInt32(pid)], signature="u")), ("Slice", "gaming.slice")],
+                               signature="(sv)")
+            bus = dbus.SessionBus(private=True)              # its own connection: the main loop's is never shared
+            try:
+                bus.call_blocking("org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                                  "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+                                  (unit, "fail", props, dbus.Array([], signature="(sa(sv))")), timeout=10)
+            finally:
+                bus.close()
+        except Exception as e:
+            log("could not move the cache process %d to gaming.slice: %s (it will not preload)" % (pid, str(e).splitlines()[0] if str(e) else e))
 
     def save_state(self):
         """Atomically write the owned set so a crash cannot leave a registration behind unnoticed."""
@@ -243,6 +267,10 @@ class Watcher:
             self.touch_signal()
         else:
             self.clear_signal()
+        try:
+            self.cache.update(procs, games)         # only decides and signals; the work is in child processes
+        except Exception as e:
+            log("cache manager error: %r" % (e,))
         live = {key(p) for p in procs}
         for d in (self.game_known, self.comp_known, self.retry):
             for k in [k for k in d if k not in live]:
@@ -302,6 +330,7 @@ class Watcher:
                 if ours:
                     self.unregister(k, what)
         self.clear_signal()
+        self.cache.shutdown()
 
 
 def main():

@@ -3,14 +3,16 @@
 # norn-managed-file
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from PyQt6.QtCore import QEvent, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
+from PyQt6.QtCore import QEvent, QEventLoop, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot  # noqa: E402
 from PyQt6.QtGui import QAction, QIcon  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QMenu, QSystemTrayIcon, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,  # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QMenu, QSystemTrayIcon, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,  # noqa: E402
                              QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QTabWidget, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget)
+import norn_cache  # noqa: E402
 import norn_common as gp  # noqa: E402
 import norn_health  # noqa: E402
 import norn_switches  # noqa: E402
@@ -19,7 +21,18 @@ import norn_ui  # noqa: E402
 REFRESH_MS = 2000
 TRAY_REFRESH_MS = 15000     # while hidden in the tray: only the game names for the tooltip
 TRAY_CHECK_MS = 5000
+LOGOUT_WAIT_S = 30          # a logout that has not ended the app after this long was cancelled
+TRAY_WAIT_S = 15            # --tray: how long to wait for a tray before showing the window instead
+TRY_AGAIN_MS = 1000         # a change refused as too quick is retried once after this long
+CACHE_REFRESH_MS = 4000     # the Cache tab, only while it is showing
 AUTOSTART_TEXT = "Start in the tray at login"
+CACHE_TEXT = "Learn games and preload their files"
+CACHE_NOTE = ("Norn notes which parts of a game's files get loaded during a session and reads them into memory "
+              "before the next start, only with spare memory and low priority. It stays on this computer. "
+              "Software cannot choose what the L3 cache holds, only how it is shared.")
+CACHE_COLUMNS = ("Game", "Sessions\nlearned", "Profile\nsize", "Last preload", "Hit rate\n(upper est.)",
+                 "Faults, first 3 min\nwith / without", "Data read, first 3 min\nwith / without",
+                 "Storage wait")
 TRAY_HINT = "Norn is still running in the tray. Use Quit in the tray menu to close it."
 ACTIVE_COLUMNS = ("Name", "PID", "Source", "GameMode", "Nice", "CPU weight", "OOM adj", "RAM")
 GAME_MODE_NOTE = "Which jobs, how many cores and how much cache are set in /etc/norn.conf."
@@ -109,15 +122,41 @@ class SetWorker(QObject):
         self.control = control
         self.request.connect(self.run)
 
+    retry_ms = TRY_AGAIN_MS
+
     @pyqtSlot(str, bool)
     def run(self, feature, on):
         try:
-            self.control.set(feature, on)
+            try:
+                self.control.set(feature, on)
+            except norn_switches.ControlError as e:
+                if e.kind != "tryagain":
+                    raise
+                QThread.msleep(self.retry_ms)           # too quick after the last change: once more, still pending
+                self.control.set(feature, on)
             self.done.emit(feature, "")
         except norn_switches.ControlError as e:
             self.done.emit(feature, e.text)
         except Exception as e:
             self.done.emit(feature, "Failed: %s" % repr(e)[:100])
+
+
+class CacheWorker(QObject):
+    """Reads the learned summaries, the settings and whether cachestat works, in its own thread, on request only."""
+    request = pyqtSignal()
+    ready = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.request.connect(self.run)
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            d = {"rows": norn_cache.summaries(), "avail": norn_cache.cachestat_probe(), "settings": norn_cache.load_settings()}
+        except Exception as e:
+            d = {"rows": [], "avail": "could not read: %r" % (e,), "settings": norn_cache.load_settings()}
+        self.ready.emit(d)
 
 
 class PickerDialog(QDialog):
@@ -216,6 +255,13 @@ class SingleInstance(QObject):
         self.server.newConnection.connect(self.on_connection)
         return self.server.listen(self.path)
 
+    def close(self):
+        """Quitting: stop answering, and remove the socket so nothing can ask a window that is going away."""
+        if self.server is not None:
+            self.server.close()
+            QLocalServer.removeServer(self.path)
+            self.server = None
+
     def on_connection(self):
         sock = self.server.nextPendingConnection()
         if sock is None:
@@ -232,6 +278,7 @@ class Win(QMainWindow):
         super().__init__()
         self.tray_probe = tray_available
         self.tray = None
+        self.single = None                      # the SingleInstance, set by main
         self.quitting = False
         self.ui = norn_ui.load_ui()
         self.setWindowTitle(gp.APP_NAME)
@@ -282,6 +329,9 @@ class Win(QMainWindow):
         central = QWidget()
         tabs.addTab(central, "Games")
         tabs.addTab(self.build_health(), "Health")
+        self.tabs = tabs
+        tabs.addTab(self.build_cache(), "Cache")
+        tabs.currentChanged.connect(lambda *_: self.cache_tab_changed())
         box = QVBoxLayout(central)
         box.addWidget(self.build_game_mode())
         self.status = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -334,9 +384,154 @@ class Win(QMainWindow):
         self.tray_timer = QTimer(self)
         self.tray_timer.setInterval(TRAY_CHECK_MS)
         self.tray_timer.timeout.connect(self.check_tray)
+        self.logout_timer = QTimer(self)
+        self.logout_timer.setSingleShot(True)
+        self.logout_timer.setInterval(LOGOUT_WAIT_S * 1000)
+        self.logout_timer.timeout.connect(self.cancel_quit)
+        self.was_visible = False
+        self.tray_timer.start()                 # always: the tray may appear after Norn starts (login race)
         if self.tray_probe() if tray is None else tray:
             self.build_tray()
         QApplication.setQuitOnLastWindowClosed(self.tray is None)
+
+    # ---- cache tab: read only while it is showing -------------------------------------------
+    def build_cache(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        self.cworker2 = CacheWorker()
+        self.cthread2 = QThread(self)
+        self.cworker2.moveToThread(self.cthread2)
+        self.cworker2.ready.connect(self.apply_cache)
+        self.cthread2.start()
+        self.cache_busy = False
+        self.cache_data = None
+        self.cache_note = ""                    # the last forget or save message, kept across refreshes
+        self.cache_timer = QTimer(self)
+        self.cache_timer.setInterval(CACHE_REFRESH_MS)
+        self.cache_timer.timeout.connect(self.refresh_cache)
+        self.cache_cb = QCheckBox(CACHE_TEXT)
+        self.cache_cb.clicked.connect(self.on_cache_setting)
+        lay.addWidget(self.cache_cb)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Preload at most:"))
+        self.cache_mode = QComboBox()
+        self.cache_mode.addItems(["Automatic (spare memory minus a reserve)", "A fixed amount"])
+        self.cache_mode.activated.connect(self.on_cache_setting)
+        self.cache_limit = QDoubleSpinBox(minimum=1, maximum=1024, decimals=1, value=8, suffix=" GiB")
+        self.cache_limit.editingFinished.connect(self.on_cache_setting)
+        row.addWidget(self.cache_mode)
+        row.addWidget(self.cache_limit)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.cache_msg = QLabel(wordWrap=True)
+        lay.addWidget(self.cache_msg)
+        lay.addWidget(QLabel(CACHE_NOTE, wordWrap=True))
+        lay.addWidget(self.heading("Games learned"))
+        self.cache_view = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True, uniformRowHeights=True)
+        self.cache_view.setHeaderLabels(CACHE_COLUMNS)
+        self.cache_view.header().setStretchLastSection(False)
+        self.cache_view.itemSelectionChanged.connect(self.render_cache_detail)
+        lay.addWidget(self.cache_view, 1)
+        self.cache_detail = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.cache_detail)
+        bar = QHBoxLayout()
+        self.forget_btn = QPushButton("Forget what was learned")
+        self.forget_btn.setEnabled(False)
+        self.forget_btn.clicked.connect(self.on_forget)
+        bar.addWidget(self.forget_btn)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+        lay.addWidget(self.heading("L3 cache shares now"))
+        self.l3_label = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.l3_label)
+        self.render_l3()
+        return w
+
+    def cache_showing(self):
+        return self.isVisible() and self.tabs.currentWidget() is self.tabs.widget(2)
+
+    def cache_tab_changed(self):
+        if self.cache_showing():
+            self.refresh_cache()
+            self.cache_timer.start()
+        else:
+            self.cache_timer.stop()
+
+    def refresh_cache(self):
+        if not self.cache_busy:
+            self.cache_busy = True
+            self.cworker2.request.emit()
+
+    @pyqtSlot(object)
+    def apply_cache(self, d):
+        self.cache_busy = False
+        self.cache_data = d
+        st = d["settings"]
+        self.cache_cb.setChecked(st["enabled"])
+        fixed = st["limit_gib"] is not None
+        self.cache_mode.setCurrentIndex(1 if fixed else 0)
+        self.cache_limit.setEnabled(fixed)
+        if fixed and not self.cache_limit.hasFocus():
+            self.cache_limit.setValue(st["limit_gib"])
+        self.cache_msg.setText("Switched off here: %s." % d["avail"] if d["avail"] else self.cache_note)
+        keep = self.cache_view.currentItem().data(0, Qt.ItemDataRole.UserRole) if self.cache_view.currentItem() else None
+        self.cache_view.setUpdatesEnabled(False)
+        self.cache_view.clear()
+        self.cache_rows = {}
+        for s in d["rows"]:
+            r = norn_cache.format_row(s)
+            self.cache_rows[r["key"]] = r
+            it = QTreeWidgetItem([r["name"], r["sessions"], r["profile"], r["last"], r["hit"], r["faults"], r["read"], r["storage"]])
+            it.setData(0, Qt.ItemDataRole.UserRole, r["key"])
+            for col in (1, 2):
+                it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.cache_view.addTopLevelItem(it)
+            if r["key"] == keep:
+                self.cache_view.setCurrentItem(it)
+        hdr = self.cache_view.header()
+        for col in range(1, len(CACHE_COLUMNS)):
+            hdr.setSectionResizeMode(col, hdr.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(0, hdr.ResizeMode.Stretch)
+        hdr.setMinimumSectionSize(60)
+        self.cache_view.setUpdatesEnabled(True)
+        self.render_cache_detail()
+
+    def render_cache_detail(self):
+        it = self.cache_view.currentItem()
+        r = getattr(self, "cache_rows", {}).get(it.data(0, Qt.ItemDataRole.UserRole)) if it else None
+        self.forget_btn.setEnabled(r is not None)
+        if r:
+            self.cache_detail.setText(r["detail"])
+        elif self.cache_view.topLevelItemCount() == 0:
+            self.cache_detail.setText("Nothing learned yet. A game is learned from its first run onwards (%s)." % norn_cache.NOT_YET)
+        else:
+            self.cache_detail.setText("Select a game to see how long it waited on storage.")
+
+    def render_l3(self):
+        self.l3_label.setText(norn_cache.l3_text(self.gm_status) if self.gm_status or self.gm_error else
+                              "Asking the root service...")
+
+    def on_cache_setting(self, *_):
+        fixed = self.cache_mode.currentIndex() == 1
+        self.cache_limit.setEnabled(fixed)
+        try:
+            norn_cache.save_settings({"enabled": self.cache_cb.isChecked(),
+                                      "limit_gib": round(self.cache_limit.value(), 1) if fixed else None})
+            self.cache_note = ""
+        except OSError as e:
+            self.cache_note = "Could not save: %s" % e
+        self.cache_msg.setText(self.cache_note)
+
+    def on_forget(self):
+        it = self.cache_view.currentItem()
+        if it is None:
+            return
+        key = it.data(0, Qt.ItemDataRole.UserRole)
+        name = it.text(0)
+        norn_cache.forget(key)
+        self.cache_note = "Forgot what was learned for %s." % name
+        self.cache_msg.setText(self.cache_note)
+        self.refresh_cache()
 
     def build_game_mode(self):
         grp = QGroupBox("Game mode")
@@ -379,6 +574,8 @@ class Win(QMainWindow):
                 del self.gm_settle[f]
                 self.gm_pending.discard(f)
         self.render_game_mode()
+        if self.cache_showing():
+            self.render_l3()
         if self.control_again:
             self.control_again = False
             self.refresh_control()
@@ -472,6 +669,8 @@ class Win(QMainWindow):
                 self.present()
 
     def present(self):
+        if self.quitting:
+            return                                  # on its way out: no new window
         self.showNormal()
         self.raise_()
         self.activateWindow()
@@ -481,14 +680,50 @@ class Win(QMainWindow):
         self.tip_timer.start()
         self.refresh_light()
 
-    def quit_all(self):
+    def begin_quit(self):
+        """Once quitting: the tray icon goes, the single-instance socket is closed and show requests are ignored."""
         self.quitting = True
+        if self.tray is not None:
+            self.tray.hide()
+        if self.single is not None:
+            self.single.close()
+
+    def begin_logout(self):
+        """The session is ending: quit as usual, but if the app is still here LOGOUT_WAIT_S later the logout was cancelled."""
+        self.was_visible = self.isVisible()
+        self.begin_quit()
+        self.logout_timer.start()
+
+    def cancel_quit(self):
+        """A cancelled logout: the tray icon, the single-instance socket and the show requests come back, and so do the
+        timers of what was on screen."""
+        self.logout_timer.stop()
+        if not self.quitting:
+            return
+        self.quitting = False
+        if self.tray is not None and self.tray_probe():
+            self.tray.show()
+        if self.single is not None and self.single.server is None:
+            self.single.listen()
+        self.tray_timer.start()
+        if self.was_visible:
+            self.present()
+            self.timer.start()
+
+    def quit_all(self):
+        self.begin_quit()
         self.close()
 
     def check_tray(self):
-        """The tray went away while the window is hidden: show the window again, nothing else would be left."""
+        """The tray may appear after Norn started: build it then. The tray went away while the window is hidden: show
+        the window again, nothing else would be left."""
+        if self.quitting:
+            return
         ok = bool(self.tray_probe())
         if self.tray is None:
+            if ok:
+                self.build_tray()
+                QApplication.setQuitOnLastWindowClosed(False)
             return
         if not ok and not self.isVisible():
             self.present()
@@ -616,10 +851,12 @@ class Win(QMainWindow):
             self.refresh()
             self.timer.start()
         self.render_autostart()
+        self.cache_tab_changed()
 
     def hideEvent(self, ev):
         super().hideEvent(ev)
         self.timer.stop()
+        self.cache_timer.stop()
         if self.tray_active() and not self.quitting:
             self.tip_timer.start()
             self.refresh_light()
@@ -640,6 +877,7 @@ class Win(QMainWindow):
                     pass
             return
         self.timer.stop()
+        self.cache_timer.stop()
         self.tip_timer.stop()
         self.tray_timer.stop()
         if not self.stop_threads(1500):
@@ -654,13 +892,13 @@ class Win(QMainWindow):
             self.quit_app()
 
     def all_threads(self):
-        return (self.thread, self.hthread, self.cthread, self.sthread)
+        return (self.thread, self.hthread, self.cthread, self.sthread, self.cthread2)
 
     def stop_threads(self, wait_ms):
         """Stop taking results and end the worker threads. True if they all ended within wait_ms each."""
         for sig, slot in ((self.worker.ready, self.apply), (self.worker.light_ready, self.apply_light),
                           (self.hworker.ready, self.apply_health), (self.cworker.ready, self.apply_control),
-                          (self.sworker.done, self.set_done)):
+                          (self.sworker.done, self.set_done), (self.cworker2.ready, self.apply_cache)):
             try:
                 sig.disconnect(slot)
             except TypeError:
@@ -836,14 +1074,37 @@ def main():
         return 0
     one.listen()
     win = Win()
+    win.single = one
     one.raised.connect(win.present)
-    app.commitDataRequest.connect(lambda *_: setattr(win, "quitting", True))      # logout: closing really closes
+    app.commitDataRequest.connect(lambda *_: win.begin_logout())    # logout: closing really closes
     app.aboutToQuit.connect(lambda: win.stop_threads(1500))
+    if tray_start:
+        wait_for_tray(win, TRAY_WAIT_S)
+    settle_start(win, tray_start)
+    return app.exec()
+
+
+def settle_start(win, tray_start):
+    """Hidden in the tray with --tray and a tray; otherwise shown. A window the user already raised while Norn was
+    waiting for the tray stays."""
     if tray_start and win.tray_active():
-        win.start_hidden()
+        if not win.isVisible():
+            win.start_hidden()
     else:
         win.show()
-    return app.exec()
+
+
+def wait_for_tray(win, seconds, step_ms=250):
+    """--tray at login: the panel may not be up yet. Wait up to `seconds` for a tray (the window stays hidden), building
+    it as soon as it appears."""
+    end = time.monotonic() + seconds
+    while win.tray is None and time.monotonic() < end:
+        win.check_tray()
+        if win.tray is not None:
+            break
+        loop = QEventLoop()
+        QTimer.singleShot(step_ms, loop.quit)
+        loop.exec()
 
 
 if __name__ == "__main__":

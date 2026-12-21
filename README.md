@@ -38,6 +38,8 @@ In Norse myth the Norns decide what each being is given. This one decides which 
   background apps on a few CPUs, hold them to a small part of the L3 cache, and freeze jobs you name. All of it is
   undone when the game ends. The window has a "Game mode" group with one checkbox per feature. See "Game mode" below.
 - Non-Steam shortcuts show their real name, read from Steam's `shortcuts.vdf`.
+- The watcher can learn which files a game loads and read them into memory before the next start (on by default, nothing
+  learned leaves your computer). See "RAM cache per game".
 - The window (PyQt6) has a "Games" tab (the game mode switches, what is in `gaming.slice`, the state of both services,
   the companion list) and a "Health" tab: a read-only check of Resizable BAR, VRR, services, GameMode, `/dev/ntsync`,
   `vm.max_map_count`, swap, L3 allocation support and the game mode settings, plus CPU boost, idle states,
@@ -98,7 +100,7 @@ logged once and ignored; the default is off.
 | `BACKGROUND_CPUS` | `auto` or a list like `0-1,16-17` | `auto` is the first 2 physical cores with their SMT siblings, and only on a CPU with at least 6 physical cores in one L3 domain; otherwise it logs "unsupported" and does nothing. A list must be online and leave at least 4 CPUs for games. |
 | `SPLIT_GUESTS` | `on` / `off` (default `off`) | Also move `qemu.slice` and `lxc` to the background CPUs. Off: guests keep all their CPUs. |
 | `CACHE_SPLIT` | `on` / `off` | Needs `CORE_SPLIT=on` and a CPU with L3 allocation (`cat_l3`). Creates two resctrl groups: `norn-game` (the whole cache) with the threads of `gaming.slice` and `session.slice`, and `norn-background` (the lowest ways) on the background CPUs. Only L3 lines are written, never memory bandwidth. If another tool already uses resctrl, Norn leaves it alone. |
-| `BACKGROUND_CACHE_WAYS` | `auto` or a number | `auto` is 1/8 of the ways, at least 2 and at least the CPU's minimum. |
+| `BACKGROUND_CACHE_WAYS` | `auto` or a number | A number is a fixed count of ways and never changes. `auto` starts at 1/8 of the ways (at least 2 and at least the CPU's minimum) and then adapts, see "The L3 split that adapts". |
 | `PAUSE` | `"system:a.service user:b.service"` | Units to freeze while a game is active and thaw afterwards. Empty by default. Only units directly under `system.slice`, or your `app.slice` / `background.slice`, are considered. A list of known core services (`systemd-*`, D-Bus, SSH, network, display managers, audio, polkit, storage, Proxmox, QEMU, LXC, Norn and others) is refused; the list cannot be complete, so choose units with care. Stopping a paused unit can wait for its stop timeout, and units with `WatchdogSec` must not be listed (a frozen unit would be killed by its watchdog). |
 
 `sudo ./install.sh --game-mode` installs the file with `CORE_SPLIT=on` and `CACHE_SPLIT=on` (`SPLIT_GUESTS=off`,
@@ -114,6 +116,60 @@ restored only if it still holds what Norn wrote. Groups without a `cpuset.cpus` 
 After upgrading the root part, run `./install.sh --user` too: the CPU weight now follows the watcher's
 game-active signal, so an old watcher would leave it at the default. Norn raises the signal only when a game
 process of the tree is inside `gaming.slice`; a game started outside it gets no game mode.
+
+## The L3 split that adapts
+
+With `CACHE_SPLIT=on` and `BACKGROUND_CACHE_WAYS=auto` the helper reads the occupancy counters of resctrl (`llc_occupancy` and
+`mbm_total_bytes` in `mon_data` of its own two groups, summed over the L3 domains; a value of "Unavailable" or "Error" counts as a bad
+read). The game's share is the part of the cache background work does not hold. Background work gets one more way (up to 1/4 of
+the ways) only when the game's occupancy stayed below 70% of its share for 60 s while all of the cache (both groups plus the default group, read from the top-level `mon_data`) was under 60% full, never in the first 3 minutes after the split is made, and gives one back (down to 1/16 of the ways, never below
+the CPU's minimum) as soon as the game has been above 85% for 10 s; between 70% and 85% nothing changes, and there is at most one step
+per 30 s. Only the background mask changes (one write; the game group always keeps the whole cache). If a write is refused the old mask stays,
+and if even that cannot be written both groups are removed. Each change is logged with the numbers. Without monitoring support
+(or after 5 unreadable reads in a row, or when the L3 size cannot be read from sysfs) the split stays at its default and says so once.
+With more than one L3 domain (separate caches, as on some multi-chiplet or multi-socket CPUs) it does not adapt: the split stays at its default and says so once. The size of the cache is taken from the L3 in sysfs. Occupancy, share and
+memory traffic of both groups are added to `/run/norn/<uid>.status` (and shown in the Cache tab). The numbers are not tested against a real
+game yet.
+
+## RAM cache per game
+
+Norn can learn which parts of a game's files get loaded during a session (the whole session, from start to exit) and read them into memory before the next start. It is on by
+default ("Learn games and preload their files" in the Cache tab) and needs no root.
+
+What it learns. When a real game starts (the same detection as above), a separate process of the watcher lists the game's files: its
+install folder, its Proton prefix and, when a Mod Organizer 2 process belongs to the same session, the mod, overwrite and stock game
+folders named in its `ModOrganizer.ini` (`base_directory`, `%BASE_DIR%`, `Z:` and the prefix's drive letters are understood). Only regular
+files owned by you are looked at, symlinks are never followed, and at most 600,000 files are used (real modlists have 260,000 to 350,000; for a game over the limit the rest is ignored, logged and shown in the Cache tab). With the
+`cachestat()` system call (Linux 6.5 or newer) it checks which 1 MiB pieces of those files are in the page cache at the start, about 3 minutes
+into the game and when the game exits. Pieces that became cached while the game ran are remembered with a score and a note whether
+they were needed in the first 3 minutes. A piece that was cached at the first scan and is not in the profile is taken as a probable early read and starts with a lower score (0.4, own mark in the profile), but only after a cold start (under 25% of the game's pieces cached at the first scan), at most as many as the preload budget or 20% of the profile cap allows (smaller files first, then shallower paths), and it is dropped after 3 launches unless it is seen used.
+The child process starts as soon as the game (or its Mod Organizer 2) is seen, but the first scan still takes a while on a big modlist: pieces the game read before that scan finished are only guessed that way. Where Mod Organizer 2 opened first, the scan made then is the baseline. Files written during the session (saves, logs, caches) are not learned; a file whose size or modification time
+changed is dropped from the profile. If `cachestat()` is missing or blocked the feature switches itself off and says why.
+
+Where it is stored. `~/.local/state/norn/cache/` (mode 0700, files 0600, written atomically, one profile per game, at most about 48 MiB each,
+corrupt files set aside as `.bad`), plus the setting in `~/.config/norn/cache.json`. A profile belongs to the Steam AppId (a shortcut's own identity) and, with
+Mod Organizer 2, the instance folder, so each modlist has its own. Nothing leaves your computer. "Forget what was learned" in the Cache tab deletes one game's
+profile; the setting off keeps what was learned but learns and preloads nothing.
+
+What it does with it. When a game with a profile starts, or as soon as its Mod Organizer 2 instance opens, a low-priority process inside `gaming.slice`
+(nice 19, the idle I/O class where the scheduler honours it) asks the kernel to read the best pieces ahead, early ones first, then by score, so the pages
+are charged to `gaming.slice`. The budget is the smaller of your limit (a number of GiB, or automatic: at most 25% of RAM) and `MemAvailable` minus a reserve of the larger of
+8 GiB and 15% of RAM and minus the memory the game still needs to reach its recorded peak (the anonymous memory of `gaming.slice`, sampled during the session), checked again about every 256 MiB. It pauses on memory or I/O pressure (`/proc/pressure` and the pressure of `gaming.slice`) and gives up if that
+lasts 20 s; it skips pieces that are already cached and stops when the game exits. Memory is never locked, but the pages are charged to `gaming.slice`, whose memory is protected while the game runs, so the kernel does not take them back first. One read-ahead call
+reads at most a few hundred KiB (512 KiB measured here), so a piece is requested in 128 KiB steps.
+
+How it checks itself. `cachestat()` cannot tell whether a preloaded page was used. So on every launch a rotating 20% of the profile (each piece is held back once in five
+launches) is not preloaded, and the 3 minute and exit scans show whether the game loaded it anyway. That fraction is the estimated hit rate. It is an upper estimate: the kernel reads ahead beside what the game asks for, so some pieces count as used that the game never needed.
+Scores: a piece we did not observe (it was cached already, or we preloaded it) keeps its score. A piece we observed cold (held back, or beyond the budget) goes up by 1 (to at most 3) when the game loaded it and is halved when it did not, and is dropped below 0.3. In a simulation with 300 live and 700 dead pieces, 90% of the dead ones were gone after 10 launches and no live one was lost.
+If the estimate stays below 30% over 3 sessions the budget is halved, and the window and the log say so. It also measures how long the game waited on storage:
+the `total=` counters of `io.pressure` of the game's own cgroup (else `gaming.slice`), over the first 3 minutes and the whole session. The value includes everything else that
+waited in that group, and the preloader's own reads; nothing is subtracted. Under 2% of the time is "storage is not holding this game back", 2 to 10% "some waiting", above 10%
+"storage is slowing loading". After 3 sessions of "not holding back" the budget for that game is halved too, but only sessions that had no preload and a mostly cold start count (a warm cache or our own preload would make any storage look fast). Missing files or counters that go backwards give "not measured yet". The
+numbers shown are major page faults and bytes read in the first 3 minutes with and without preload, where both are known.
+
+Limits. Software cannot choose what the L3 cache holds, only how it is shared between groups (above); this feature fills the page cache in RAM, not the CPU caches. It reads
+files, so it can only help a game that is limited by loading them, and it can do nothing for a game limited by its engine. The files are listed as a stream and only those with cached or profiled pieces are kept. A whole session over 350,000 generated one-page files (real child, first scan and exit scan) took 97 MiB peak memory and about 21.5 s of CPU when 10% were cached at the start, and 108 MiB and 21.6 s of CPU with every file cached (a warm start adds no probable pieces). A full scan of 200,000 small files took about 4.3 s of CPU on the
+development machine (three scans per session, in the low-priority process). It has not been tested with a real game.
 
 ## Switches in the window
 
@@ -160,8 +216,9 @@ notification saying so (remembered in `~/.config/norn/ui.json`). A left click on
 window. The menu has Open, the three game mode switches (same state, pending and disabled behaviour as the checkboxes,
 never shown before the root service accepts a change), "Start in the tray at login" and Quit. Quit is the only thing that
 ends the app. The tooltip reads "Norn: no game running" or the names of the running games. Starting Norn again raises
-the running window (a user-only socket in `$XDG_RUNTIME_DIR/norn`); `norn-gui --tray` starts hidden when a tray is
-available and shows the window otherwise. Without a tray, closing quits as before; if the tray disappears while the
+the running window (a user-only socket in `$XDG_RUNTIME_DIR/norn`); `norn-gui --tray` waits up to 15 s for a tray (the panel may not be up yet at login), starts hidden when one
+appears and shows the window otherwise. A tray that appears later is picked up within a few seconds. Once quitting, the tray icon goes away, the socket is closed and
+requests to show the window are ignored. Without a tray, closing quits as before; if the tray disappears while the
 window is hidden, the window is shown again. Logout ends the app cleanly.
 
 While hidden, Norn refreshes every 15 s and only reads the names of the running games for the tooltip; the root service
@@ -178,12 +235,13 @@ sudo ./install.sh uninstall
 
 Only files the installer wrote are removed (including a marked `/etc/norn.conf`, the switches service files and the
 `/var/lib/norn/<uid>.switches` files that match the strict format; D-Bus is reloaded, not restarted). Your companion list (`~/.config/norn/companions.json`)
-is kept. The reclaim and swap settings return to normal at the next boot.
+is kept, and so is everything else in `~/.config/norn` (the health marks, the launcher list, the window and cache settings). What the cache learned
+(`~/.local/state/norn/cache`) is kept too; delete that folder by hand to remove it. The reclaim and swap settings return to normal at the next boot.
 
 ## Limits
 
 - One gaming user per machine is supported: the guest settings the root service changes are shared state.
-- Game mode (core split, L3 split, pausing and the switches) has not been tested with a real game yet.
+- Game mode (core split, L3 split, pausing and the switches) and the RAM cache have not been tested with a real game yet.
 - Early version. Developed on Debian with KDE Plasma, Steam and an AMD GPU; other setups are untested.
 - The GameMode GPU file is written only for AMD (`amdgpu`) cards. Other GPUs are left alone.
 - Disk priority is not handled yet.
@@ -211,7 +269,7 @@ is kept. The reclaim and swap settings return to normal at the next boot.
 ## Tests
 
 `python3 -m unittest discover -s tests` runs without root or cgroups; `tests/run_all.sh` runs the test
-modules in parallel (under a minute). The switches service is tested on a private `dbus-daemon` started by the test
+modules in parallel (under a minute; `tests/bench_scan.py` times one scan of many small files and is run by hand). The cache tests use generated files and fake `/proc`, pressure, `cachestat()` and resctrl trees, plus one real `cachestat()`/read-ahead check on a temp file that is skipped where the kernel or filesystem cannot do it. The switches service is tested on a private `dbus-daemon` started by the test
 (with stand-ins for polkit and systemd, never the real system bus) and is skipped without `python3-dbus`,
 `python3-gi` and `dbus-daemon`. `tests/gui_smoke.py` checks
 the window headless (`QT_QPA_PLATFORM=offscreen`) and needs PyQt6.

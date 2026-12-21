@@ -1,5 +1,6 @@
 """Game mode in root/norn: config, core split, L3, pause, restore on every exit path. Fake trees only."""
 import importlib.machinery
+import json
 import importlib.util
 import os
 import signal
@@ -494,6 +495,358 @@ class Resctrl(GameBase):
         self.run_helper("--reset", UID)
         self.assertEqual(self.groups(), [])
         self.assertEqual(self.cpus("system.slice"), "0-15")
+
+
+class ResctrlKit(GameBase):
+    """A fake resctrl tree, a game running and the L3 split on; the helpers the L3 tests below share."""
+
+    def setUp(self):
+        super().setUp()
+        self.rc = self.tmp.name + "/resctrl"
+        write(self.rc + "/schemata", "    MB:0=2048;1=2048\n    L3:0=ffff;1=ffff\n")
+        write(self.rc + "/info/L3/cbm_mask", "ffff\n")
+        write(self.rc + "/info/L3/min_cbm_bits", "1\n")
+        write(self.rc + "/info/last_cmd_status", "ok\n")
+        self.write_conf("CORE_SPLIT=on\nCACHE_SPLIT=on\n")
+        write(self.gaming + "/app.scope/cgroup.threads", "11\n12\n")
+        write(self.usercg + "/session.slice/cgroup.threads", "21\n")
+        self.set_game(True)
+
+    def stub(self, name, body):
+        p = self.tmp.name + "/" + name
+        write(p, "#!/bin/sh\n" + body)
+        os.chmod(p, 0o755)
+        return p
+
+    def groups(self):
+        return sorted(n for n in os.listdir(self.rc) if n.startswith("norn-") and os.path.isdir(self.rc + "/" + n))
+
+
+class AdaptiveL3(ResctrlKit):
+    """BACKGROUND_CACHE_WAYS=auto follows how much of its share the game really uses (fake resctrl, fake clock)."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.rc + "/info/L3_MON/mon_features", "llc_occupancy\nmbm_total_bytes\n")
+        write(self.rc + "/schemata", "    MB:0=2048\n    L3:0=ffff\n")
+        for c in range(16):
+            write("%s/sys/devices/system/cpu/cpu%d/cache/index3/size" % (self.tmp.name, c), "65536K\n")   # one domain: 64 MiB (the split only adapts with one L3 cache)
+
+    def mon(self, group, occ, mbm="1000", domains=1):
+        """Counters of one group. The numbers are written as the sum of a fake pair of caches, so one domain gets twice."""
+        for d in range(domains):
+            v = occ * 2 // domains if isinstance(occ, int) else occ
+            m = int(mbm) * 2 // domains if str(mbm).isdigit() else mbm
+            write("%s/%s/mon_data/mon_L3_%02d/llc_occupancy" % (self.rc, group, d), "%s\n" % v)
+            write("%s/%s/mon_data/mon_L3_%02d/mbm_total_bytes" % (self.rc, group, d), "%s\n" % m)
+
+    def module(self):
+        h = load_helper_module()
+        h.RESCTRL, h.SYS, h.GROUPS = self.rc, self.tmp.name + "/sys", ("norn-game", "norn-background")
+        h.ADAPT_GRACE = 0                                    # the start-up grace has its own test
+        self.t = [1000.0]
+        h.mono = lambda: self.t[0]
+        h.log_once.__globals__["warned"].clear()
+        for g in h.GROUPS:
+            os.makedirs(self.rc + "/" + g, exist_ok=True)
+        self.lines = []
+        h.log = self.lines.append
+        return h
+
+    def setup_split(self, h, ways="auto", n=2):
+        h.adapt_setup({"ways": ways}, n, 16, 1, ["0"], {0})
+        write(self.rc + "/norn-background/schemata", "L3:0=3\n")
+        return h.R["ad"]
+
+    def advance(self, h, secs, occ_game, occ_bg=0, step=5):
+        """Run adapt_tick every `step` seconds for `secs` seconds with a constant game occupancy (bytes per domain)."""
+        end = self.t[0] + secs
+        while self.t[0] < end:
+            self.mon("norn-game", occ_game)
+            self.mon("norn-background", occ_bg)
+            self.mon("", self.other)
+            h.adapt_tick()
+            self.t[0] += step
+
+    other = 0                                                # what the rest of the system holds in the cache
+
+    def bg_mask(self):
+        return read(self.rc + "/norn-background/schemata")
+
+    def test_range_and_default(self):
+        a = self.setup_split(self.module())
+        self.assertEqual((a["n"], a["lo"], a["hi"], a["default"]), (2, 1, 4, 2))                        # 1/16 .. 1/4 of 16 ways
+        h = self.module()
+        h.adapt_setup({"ways": "auto"}, 4, 16, 4, ["0"], {0})
+        self.assertEqual((h.R["ad"]["lo"], h.R["ad"]["hi"], h.R["ad"]["default"]), (4, 4, 4))           # at least the CPU's minimum
+
+    def test_low_use_for_60_seconds_gives_one_more_way_then_waits_30_seconds(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.advance(h, 55, 5 << 20)                         # 10 MiB of a 56 MiB share: below 70%
+        self.assertEqual(a["n"], 2)                          # not yet: 60 s are needed
+        self.advance(h, 10, 5 << 20)
+        self.assertEqual(a["n"], 3)
+        self.assertEqual(self.bg_mask(), "L3:0=7")
+        self.assertTrue(any("2 -> 3 of 16 ways" in l and "game occupancy 10 MiB" in l for l in self.lines), self.lines)
+        t = self.t[0]
+        self.advance(h, 25, 5 << 20)
+        self.assertEqual(a["n"], 3)                          # one step per 30 s at most
+        self.advance(h, 120, 5 << 20)
+        self.assertEqual(a["n"], 4)                          # and it stops at 1/4 of the ways
+        self.advance(h, 120, 5 << 20)
+        self.assertEqual(a["n"], 4)
+        self.assertGreater(self.t[0], t)
+
+    def test_high_use_for_10_seconds_takes_one_back_and_the_dead_band_holds(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.advance(h, 200, 24 << 20)                       # 48 of 56 MiB = 86%: above 85%
+        self.assertEqual(a["n"], 1)                          # taken back down to the minimum, one step per 30 s
+        self.assertEqual(self.bg_mask(), "L3:0=1")
+        h = self.module()
+        a = self.setup_split(h)
+        self.advance(h, 400, 22 << 20)                       # 44 of 56 MiB = 78%: inside the dead band
+        self.assertEqual(a["n"], 2)
+        self.advance(h, 400, 20 << 20)                       # 40 of 56 = 71%: still inside
+        self.assertEqual(a["n"], 2)
+
+    def test_a_short_burst_does_not_start_the_timer_over(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.advance(h, 50, 5 << 20)
+        self.advance(h, 5, 22 << 20)                         # back in the band: the 60 s start over
+        self.advance(h, 50, 5 << 20)
+        self.assertEqual(a["n"], 2)
+        self.advance(h, 20, 5 << 20)
+        self.assertEqual(a["n"], 3)
+
+    def test_the_start_up_grace_keeps_background_from_growing_for_three_minutes(self):
+        h = self.module()
+        h.ADAPT_GRACE = 180
+        a = self.setup_split(h)
+        self.advance(h, 170, 5 << 20)
+        self.assertEqual(a["n"], 2)                          # idle for 170 s, still in the grace
+        self.advance(h, 20, 5 << 20)
+        self.assertEqual(a["n"], 3)
+
+    def test_a_busy_cache_overall_keeps_background_from_growing_even_when_the_game_is_low(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.other = 40 << 20                                # the rest of the system fills 80 of 64 MiB: not idle
+        self.advance(h, 200, 5 << 20)
+        self.assertEqual(a["n"], 2)
+        self.other = 5 << 20                                 # 10 + 10 + 0 of 64 MiB: really idle
+        self.advance(h, 70, 5 << 20)
+        self.assertEqual(a["n"], 3)
+        h = self.module()
+        a = self.setup_split(h)
+        os.unlink(self.rc + "/mon_data/mon_L3_00/llc_occupancy")      # the default group cannot be read: no growth
+        self.t[0] += 10
+        for _ in range(30):
+            self.mon("norn-game", 5 << 20)
+            self.mon("norn-background", 0)
+            os.unlink(self.rc + "/mon_data/mon_L3_00/llc_occupancy") if os.path.exists(self.rc + "/mon_data/mon_L3_00/llc_occupancy") else None
+            h.adapt_tick()
+            self.t[0] += 5
+        self.assertEqual(a["n"], 2)
+
+    def test_more_than_one_l3_cache_stays_at_the_default_and_says_so(self):
+        h = self.module()
+        write(self.rc + "/schemata", "    L3:0=ffff;1=ffff\n")
+        h.adapt_setup({"ways": "auto"}, 2, 16, 1, ["0", "1"], {0, 1})
+        a = h.R["ad"]
+        self.assertIn("separate L3 caches", a["off"])
+        write(self.rc + "/norn-background/schemata", "L3:0=3;1=3\n")
+        for _ in range(40):
+            self.mon("norn-game", 5 << 20, domains=2)
+            self.mon("norn-background", 0, domains=2)
+            self.mon("", 0, domains=2)
+            h.adapt_tick()
+            self.t[0] += 10
+        self.assertEqual(a["n"], 2)
+        self.assertEqual(self.bg_mask(), "L3:0=3;1=3")
+        self.assertEqual(len([l for l in self.lines if "separate L3 caches" in l]), 1)
+
+    def test_a_fixed_number_never_moves_but_still_shows_the_numbers(self):
+        h = self.module()
+        a = self.setup_split(h, ways="5", n=5)
+        self.advance(h, 300, 1 << 20)
+        self.assertEqual(a["n"], 5)
+        d = h.l3_status(a)
+        self.assertEqual((d["mode"], d["ways_background"], d["game_occupancy_mib"]), ("fixed", 5, 2))
+
+    def test_unavailable_and_error_values_count_as_bad_reads_and_five_in_a_row_stop_the_adapting(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.advance(h, 70, 5 << 20)
+        self.assertEqual(a["n"], 3)
+        for bad in ("Unavailable", "Error"):
+            write(self.rc + "/norn-game/mon_data/mon_L3_00/llc_occupancy", bad + "\n")
+            for _ in range(4):
+                h.adapt_tick()
+            self.assertEqual(a["bad"], 4)
+            self.mon("norn-game", 5 << 20)                    # a good read resets the count
+            h.adapt_tick()
+            self.assertEqual(a["bad"], 0)
+        write(self.rc + "/norn-game/mon_data/mon_L3_00/llc_occupancy", "Unavailable\n")
+        for _ in range(5):
+            h.adapt_tick()
+        self.assertTrue(a["off"])
+        self.assertEqual(a["n"], 2)                           # back at the default
+        self.assertEqual(self.bg_mask(), "L3:0=3")
+        self.assertEqual(len([l for l in self.lines if "stays at its default" in l]), 1)               # said once
+        self.advance(h, 200, 5 << 20)
+        self.assertEqual(a["n"], 2)
+        self.assertNotIn("game_occupancy_mib", h.l3_status(a))
+
+    def test_a_missing_counter_file_is_a_bad_read(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.mon("norn-game", 1)
+        self.mon("norn-background", 1)
+        os.unlink(self.rc + "/norn-game/mon_data/mon_L3_00/llc_occupancy")
+        h.adapt_tick()
+        self.assertEqual(a["bad"], 1)
+
+    def test_no_monitoring_support_stays_at_the_default_and_says_so_once(self):
+        os.unlink(self.rc + "/info/L3_MON/mon_features")
+        h = self.module()
+        a = self.setup_split(h)
+        self.assertIn("no L3 occupancy monitoring", a["off"])
+        self.advance(h, 200, 1 << 20)
+        self.assertEqual(a["n"], 2)
+        self.assertEqual(len([l for l in self.lines if "stays at its default" in l]), 1)
+        h = self.module()
+        write(self.rc + "/info/L3_MON/mon_features", "mbm_total_bytes\n")                              # occupancy not among them
+        self.assertTrue(self.setup_split(h)["off"])
+
+    def test_bandwidth_comes_from_the_byte_counter_and_a_backwards_counter_is_skipped(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.mon("norn-game", 1 << 20, mbm=str(0))
+        self.mon("norn-background", 0, mbm="0")
+        h.adapt_tick()
+        self.t[0] += 10
+        self.mon("norn-game", 1 << 20, mbm=str(50 << 20))     # 2 domains x 50 MiB in 10 s
+        self.mon("norn-background", 0, mbm="0")
+        h.adapt_tick()
+        d = h.l3_status(a)
+        self.assertEqual(d["game_bandwidth_mib_s"], 10)
+        self.assertEqual(d["background_bandwidth_mib_s"], 0)
+        self.t[0] += 10
+        self.mon("norn-game", 1 << 20, mbm="5")               # went backwards: no number, no crash
+        h.adapt_tick()
+        self.assertNotIn("game_bandwidth_mib_s", h.l3_status(a))
+
+    def test_a_refused_mask_write_keeps_the_old_mask_and_a_double_failure_tears_the_split_down(self):
+        h = self.module()
+        a = self.setup_split(h)
+        undone = []
+        h.l3_undo = undone.append
+        os.chmod(self.rc + "/norn-background/schemata", 0o444)
+        if os.access(self.rc + "/norn-background/schemata", os.W_OK):
+            self.skipTest("running as a user that ignores file modes")
+        self.advance(h, 70, 5 << 20)
+        self.assertEqual(a["n"], 2)                           # the step was refused: nothing changed
+        self.assertEqual(self.bg_mask(), "L3:0=3")
+        self.assertTrue(undone)                               # and since even the old mask could not be written again, undo
+
+    def test_status_numbers(self):
+        h = self.module()
+        a = self.setup_split(h)
+        self.mon("norn-game", 10 << 20, mbm="7")
+        self.mon("norn-background", 3 << 20, mbm="9")
+        self.mon("", 1 << 20)
+        h.adapt_tick()
+        d = h.l3_status(a)
+        self.assertEqual(d["other_occupancy_mib"], 2)
+        self.assertEqual((d["mode"], d["ways_total"], d["ways_background"], d["ways_min"], d["ways_max"]), ("auto", 16, 2, 1, 4))
+        self.assertEqual((d["game_occupancy_mib"], d["game_share_mib"]), (20, 56))
+        self.assertEqual((d["background_occupancy_mib"], d["background_share_mib"]), (6, 8))
+
+    def test_end_to_end_in_the_helper_loop_and_the_status_file(self):
+        pr = self.start(L3_UP_S="0.3", L3_STEP_S="0.3", L3_DOWN_S="0.3", L3_GRACE_S="0")
+        self.assertTrue(wait_for(lambda: len(self.groups()) == 2))
+        def feed():
+            self.mon("norn-game", 5 << 20)
+            self.mon("norn-background", 0)
+            self.mon("", 0)
+            return read(self.rc + "/norn-background/schemata") == "L3:0=7"
+        self.assertTrue(wait_for(feed, timeout=15))
+        status = "%s/state/%s.status" % (self.tmp.name, UID)
+        self.assertTrue(wait_for(lambda: json.loads(read(status)).get("l3", {}).get("ways_background") == 3))
+        st = json.loads(read(status))
+        self.assertTrue(st["features"]["cache_split"]["applied"])
+        self.set_game(False)
+        self.assertTrue(wait_for(lambda: self.groups() == []))
+        self.stop(pr)
+        self.assertNotIn("l3", json.loads(read("%s/state/%s.status" % (self.tmp.name, UID))) if os.path.exists("%s/state/%s.status" % (self.tmp.name, UID)) else {})
+
+    def test_a_crash_with_a_changed_mask_is_put_back_by_the_restore(self):
+        pr = self.start(L3_UP_S="0.2", L3_STEP_S="0.2", L3_GRACE_S="0")
+        self.assertTrue(wait_for(lambda: len(self.groups()) == 2))
+        def moved():
+            self.mon("norn-game", 5 << 20)
+            self.mon("norn-background", 0)
+            self.mon("", 0)
+            return read(self.rc + "/norn-background/schemata") != "L3:0=3"
+        self.assertTrue(wait_for(moved, timeout=15))
+        pr.kill()
+        pr.wait()
+        self.assertEqual(read(self.rc + "/norn-game/schemata"), "L3:0=ffff")       # the game group never had a partial mask
+        self.run_helper("--reset", UID)
+        self.assertEqual(self.groups(), [])
+
+    def test_both_masks_are_always_valid_while_it_steps(self):
+        h = self.module()
+        a = self.setup_split(h)
+        write(self.rc + "/norn-game/schemata", "L3:0=ffff\n")
+        seen = set()
+        for occ in (5 << 20, 5 << 20, 24 << 20):
+            self.advance(h, 130, occ)
+            seen.add((read(self.rc + "/norn-game/schemata"), self.bg_mask()))
+        for game, bg in seen:
+            self.assertEqual(game, "L3:0=ffff")                                        # the game keeps the whole cache
+            for part in bg[3:].split(";"):
+                mask = int(part.split("=")[1], 16)
+                self.assertTrue(mask and (mask + 1) & mask == 0)                               # not empty, contiguous from bit 0
+
+
+class TeardownRetry(ResctrlKit):
+    """A failed L3 teardown after a settings change is retried before the split is rebuilt (fake tree)."""
+
+    def status(self):
+        return json.loads(read("%s/state/%s.status" % (self.tmp.name, UID)))
+
+    def test_a_teardown_that_fails_after_a_settings_change_is_retried_and_status_is_honest(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        write(self.tmp.name + "/proc/cpuinfo", "flags\t\t: fpu cat_l3\n")
+        pr = self.start()
+        self.assertTrue(wait_for(lambda: len(self.groups()) == 2))
+        self.assertTrue(wait_for(lambda: self.status()["features"]["cache_split"]["applied"]))
+        os.chmod(self.rc, 0o555)                                       # groups cannot be removed now
+        try:
+            self.write_conf("CORE_SPLIT=on\nCACHE_SPLIT=on\nBACKGROUND_CACHE_WAYS=4\n")
+            self.assertTrue(wait_for(lambda: "undoing" in self.status()["features"]["cache_split"]["reason"]))
+            f = self.status()["features"]["cache_split"]
+            self.assertFalse(f["applied"])                              # not claimed as active meanwhile
+            self.assertEqual(read(self.rc + "/norn-background/schemata"), "L3:0=3;1=3")      # old masks, not rebuilt over it
+        finally:
+            os.chmod(self.rc, 0o755)
+        self.assertTrue(wait_for(lambda: read(self.rc + "/norn-background/schemata") == "L3:0=f;1=f"))
+        self.assertTrue(wait_for(lambda: self.status()["features"]["cache_split"]["applied"]))
+        self.stop(pr)
+
+    def test_a_failed_umount_keeps_the_mounted_by_us_record(self):
+        write(self.tmp.name + "/state/%s.state" % UID, '{"guests": {}, "cpuset": {}, "frozen": [], "l3": {"mounted": true}}')
+        self.set_game(False)
+        self.run_helper(UMOUNT_CMD="false")
+        self.assertEqual(json.loads(read(self.tmp.name + "/state/%s.state" % UID))["l3"], {"mounted": True})
+        stub = self.stub("umount-ok", 'rm -f "%s/schemata"\n' % self.rc)
+        self.run_helper(UMOUNT_CMD=stub)
+        self.assertFalse(os.path.exists(self.tmp.name + "/state/%s.state" % UID))             # unmounted: record gone
 
 
 class PauseTest(GameBase):

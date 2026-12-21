@@ -16,8 +16,7 @@ if HAVE_QT:
     from PyQt6.QtWidgets import QSystemTrayIcon
 
 
-@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
-class Tray(Fixture, unittest.TestCase):
+class TrayKit:
     def setUp(self):
         super().setUp()
         os.environ["NORN_UI"] = self.tmp.name + "/ui.json"
@@ -39,6 +38,9 @@ class Tray(Fixture, unittest.TestCase):
         w.quit_app = lambda: w.quits.append(1)
         return w
 
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
+class Tray(TrayKit, Fixture, unittest.TestCase):
     def test_closing_hides_and_the_app_keeps_running(self):
         w = self.win()
         w.show()
@@ -211,6 +213,116 @@ class Tray(Fixture, unittest.TestCase):
         w = self.win()
         w.show()
         w.quitting = True                                           # what commitDataRequest does
+        w.close()
+        self.assertTrue(wait_until(lambda: w.thread.isFinished()))
+        self.assertEqual(w.quits, [1])
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
+class LateTray(TrayKit, Fixture, unittest.TestCase):
+    """The tray may appear after Norn started (login race); quitting is final."""
+    def test_a_tray_that_appears_later_is_built_and_closing_then_hides(self):
+        self.avail = False
+        w = self.win(tray=False)
+        w.tray_probe = lambda: self.avail
+        self.assertIsNone(w.tray)
+        self.assertTrue(w.tray_timer.isActive())                     # always running
+        w.check_tray()
+        self.assertIsNone(w.tray)
+        self.avail = True
+        w.check_tray()
+        self.assertIsNotNone(w.tray)
+        self.assertFalse(self.gui.QApplication.quitOnLastWindowClosed())
+        w.tray.showMessage = lambda *a: self.messages.append(a)
+        w.show()
+        w.close()                                                    # now hides instead of quitting
+        self.assertFalse(w.isVisible())
+        self.assertEqual(w.quits, [])
+        w.quit_all()
+
+    def test_wait_for_tray_returns_as_soon_as_it_appears_and_gives_up_after_the_limit(self):
+        self.avail = False
+        w = self.win(tray=False)
+        w.tray_probe = lambda: self.avail
+        t = time.monotonic()
+        self.gui.wait_for_tray(w, 0.4, step_ms=50)
+        self.assertGreaterEqual(time.monotonic() - t, 0.35)
+        self.assertIsNone(w.tray)
+        self.assertFalse(w.isVisible())                              # it never showed the window itself
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(150, lambda: setattr(self, "avail", True))
+        t = time.monotonic()
+        self.gui.wait_for_tray(w, 5, step_ms=50)
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertIsNotNone(w.tray)
+        w.quit_all()
+
+    def test_once_quitting_the_tray_hides_the_socket_closes_and_show_requests_are_ignored(self):
+        path = self.tmp.name + "/gui.sock"
+        one = self.gui.SingleInstance(path)
+        self.assertTrue(one.listen())
+        w = self.win()
+        w.single = one
+        w.show()
+        w.begin_quit()
+        self.assertFalse(w.tray.isVisible())
+        self.assertIsNone(one.server)
+        self.assertFalse(os.path.exists(path))
+        w.hide()
+        w.present()                                                  # a second start's raise request, or a tray click
+        self.assertFalse(w.isVisible())
+        w.on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+        self.assertFalse(w.isVisible())
+        w.check_tray()                                               # and the tray is not rebuilt or shown again
+        self.assertFalse(w.tray.isVisible())
+        probe = self.gui.SingleInstance(path)
+        self.assertFalse(probe.other_running())                      # nobody answers any more
+        w.close()
+        self.assertTrue(wait_until(lambda: w.thread.isFinished()))
+
+    def test_a_window_raised_while_waiting_for_the_tray_is_not_hidden_again(self):
+        w = self.win()
+        self.gui.settle_start(w, True)
+        self.assertFalse(w.isVisible())                              # --tray with a tray: hidden
+        w.present()
+        self.gui.settle_start(w, True)
+        self.assertTrue(w.isVisible())                               # the user raised it: it stays
+        w.hide()
+        w.present()                                                  # raised during the wait, before settle_start
+        self.gui.settle_start(w, True)
+        self.assertTrue(w.isVisible())
+        w.quit_all()
+
+    def test_a_cancelled_logout_brings_back_the_tray_the_socket_and_show_requests(self):
+        path = self.tmp.name + "/gui.sock"
+        one = self.gui.SingleInstance(path)
+        self.assertTrue(one.listen())
+        w = self.win()
+        w.single = one
+        w.show()
+        w.begin_logout()
+        self.assertTrue(w.logout_timer.isActive())
+        self.assertFalse(w.tray.isVisible())
+        self.assertIsNone(one.server)
+        w.hide()
+        w.present()
+        self.assertFalse(w.isVisible())                              # ignored while quitting
+        w.logout_timer.stop()
+        w.cancel_quit()                                              # what the timer does when the app is still here
+        self.assertTrue(w.tray.isVisible())
+        self.assertIsNotNone(one.server)
+        self.assertTrue(self.gui.SingleInstance(path).other_running(raise_it=False))
+        self.assertTrue(w.isVisible())                               # the window that was open is back
+        w.hide()
+        w.present()
+        self.assertTrue(w.isVisible())                               # show requests work again
+        self.assertTrue(w.tray_timer.isActive())
+        w.quit_all()
+
+    def test_logout_uses_the_same_quit_path(self):
+        w = self.win()
+        w.show()
+        w.begin_quit()
         w.close()
         self.assertTrue(wait_until(lambda: w.thread.isFinished()))
         self.assertEqual(w.quits, [1])

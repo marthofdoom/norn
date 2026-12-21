@@ -1,5 +1,18 @@
+import atexit
+import json
 import os
+import shutil
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
+
+# Tests never read or write the real cache settings or profiles, and never start a cache process by accident:
+# the settings say "off" unless a test of the cache itself says otherwise.
+_iso = tempfile.mkdtemp(prefix="norn-test-")
+atexit.register(shutil.rmtree, _iso, True)
+with open(_iso + "/cache.json", "w") as _f:
+    json.dump({"enabled": False}, _f)
+os.environ["NORN_CACHE_CONFIG"] = _iso + "/cache.json"
+os.environ["NORN_CACHE_DIR"] = _iso + "/cache"

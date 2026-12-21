@@ -283,6 +283,14 @@ class ControlInstall(Base):
         self.assertEqual(self.calls().count("systemctl reload polkit.service"), 3)
         self.assertFalse([c for c in self.calls() if "restart polkit" in c or "restart dbus" in c])
 
+    def test_polkit_is_reloaded_only_when_it_is_active(self):
+        self.stub_script("systemctl", 'case "$*" in "is-active --quiet polkit.service") exit 3;; esac')
+        self.assertEqual(self.sh().returncode, 0)
+        self.assertEqual(self.sh("uninstall").returncode, 0)
+        c = self.calls()
+        self.assertIn("systemctl is-active --quiet polkit.service", c)
+        self.assertNotIn("systemctl reload polkit.service", c)
+
     def test_a_failed_polkit_reload_is_named_in_both_directions(self):
         self.stub_script("systemctl", 'case "$*" in "reload polkit.service") exit 1;; esac')
         r = self.sh()
@@ -418,6 +426,7 @@ class UserInstall(Base):
             with open(p) as f:
                 self.assertIn("norn-managed-file", f.read())
         self.assertTrue(os.path.exists(self.home + "/.local/lib/norn/norn_ui.py"))
+        self.assertTrue(os.path.exists(self.home + "/.local/lib/norn/norn_cache.py"))
         self.assertEqual(self.sh("--user").returncode, 0)                           # rerun
         self.assertEqual(self.sh("--user", "uninstall").returncode, 0)
         left = [os.path.join(a, b) for a, _, fs in os.walk(self.home) for b in fs]

@@ -27,6 +27,16 @@ Done (settings in `/etc/norn.conf`, re-read by the root service within seconds o
   `/etc/norn.conf`.
 - Tray icon: closing hides the window, a menu with the switches, one instance per user, optional start in the tray.
 
+- RAM cache per game (code written, not tested with a real game): learns which 1 MiB pieces of a game's files (install folder,
+  Proton prefix, Mod Organizer 2 mod, overwrite and stock game folders) become cached during play, using `cachestat()`, keeps a
+  decaying score per piece in a private per-game profile, and reads the best ones back with read-ahead from a low-priority process
+  in `gaming.slice` before the next start. It holds back a rotating 20% of the profile each launch to estimate the hit rate (an upper estimate),
+  halves its budget for a hit rate under 30% over 3 sessions, and measures the wait on storage from `io.pressure` (halving the budget
+  after 3 sessions of "not holding back"). Setting and "Forget" in a Cache tab. Software cannot choose what the L3 cache holds, only
+  how it is shared, so the L3 part is the adaptive split below.
+- Adaptive L3 split: with `BACKGROUND_CACHE_WAYS=auto` the background share moves between 1/16 and 1/4 of the ways from the occupancy
+  counters (one way per 30 s at most, with a dead band, a 3 minute start-up grace, only while the whole cache is idle, and only with one L3 domain), and the numbers go to the status file and the Cache tab.
+
 Next:
 - GPU: full clocks or a fixed, sustainable clock. Raising the power limit is off by default.
 - Norn never changes firmware settings or CPU clock limits.

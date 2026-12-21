@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import time
 import unittest
 
 import _path
@@ -118,6 +119,45 @@ class WatcherState(unittest.TestCase):
         finally:
             watch.log = saved
         self.assertEqual(len([l for l in lines if "interpreter" in l]), 1)
+
+    def test_the_signal_stays_fresh_while_the_cache_process_is_moved_slowly(self):
+        import norn_cache
+        reaper = gp.Proc()
+        reaper.pid, reaper.ppid, reaper.start, reaper.comm, reaper.exe, reaper.nice, reaper.rss = 99, 1, 7, "reaper", "/x/reaper", 0, 1
+        reaper.argv = ["/x/reaper", "SteamLaunch", "AppId=123", "--"]
+        gp.scan = lambda uid=None: {1: fake_proc(1, "init", 1), 99: reaper}
+        sig = self.tmp.name + "/run/game-active"
+        seen = []
+
+        class Child:
+            proc = type("P", (), {"pid": 4242})()
+            lines = []
+
+            def send(self, line):
+                pass
+
+            def alive(self):
+                return True
+
+            def close(self):
+                pass
+
+        w = watch.Watcher(False, self.state, sig)
+        w.active_games = lambda *a: ([99], w.eligible.__setitem__((99, 7), True))[0]
+        w.cache = norn_cache.CacheManager(False, w.adopt, lambda spec: Child(), lambda: {"enabled": True, "limit_gib": 1.0},
+                                          lambda: "", lambda m: None)
+        real = w.cache.update
+        w.cache.update = lambda procs, games: (seen.append(os.path.exists(sig)), real(procs, games))[1]
+        w.adopt_now = lambda pid: time.sleep(1.5)                  # a slow systemd
+        t = time.monotonic()
+        w.tick()
+        took = time.monotonic() - t
+        self.assertLess(took, 0.8)                                  # the main loop did not wait for the move
+        self.assertEqual(seen, [True])                              # and the signal was written before the cache manager ran
+        m0 = os.stat(sig).st_mtime_ns
+        time.sleep(0.05)
+        w.tick()
+        self.assertGreater(os.stat(sig).st_mtime_ns, m0)            # still refreshed on the next tick, adopt still running
 
 
 if __name__ == "__main__":
