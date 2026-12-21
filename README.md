@@ -183,6 +183,10 @@ Norn (see `src/norn_framelog.py`); without it nothing is recorded.
 - Otherwise, and for native Linux games: not measured.
 - 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times. Stutter: a
   frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are pauses.
+- With several windows: of those with enough frames and at least a tenth of the longest one's time, the one that
+  started last counts, so that a launcher does not.
+- "preload" means files were preloaded during the session; "preload enabled" only that the setting was on.
+- After 10.7 days without a reboot Wine's time stamps overflow. Norn decodes them when that can be done for certain.
 - Developers: `tools/frame-times.py LOG [--mangohud FILE.csv]` judges a log. `tools/frame-capture.sh` and
   `tools/frame-analyze.py` are an experiment in guessing frames from kernel events; Norn does not use them.
 

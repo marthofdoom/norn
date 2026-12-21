@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import _path
 import norn_common as gp
@@ -316,8 +317,11 @@ def fps_lines(n, fps, start=100.0, pid="0020", digits=6):
         digits, start + 1.5 * i, pid, 9999.0 if i == 0 else fps) for i in range(n)]
 
 
-def judged(lines, after=0):
-    f = fl.Frames(after)
+NOW = 900000 * 1000000                  # Wine's clock for the made-up lines: below the first wrap
+
+
+def judged(lines, after=0, now=NOW):
+    f = fl.Frames(after, lambda: now)
     for line in lines:
         f.feed(line)
     return f, f.result()
@@ -328,7 +332,12 @@ class FrameLines(unittest.TestCase):
         self.assertEqual(fl.parse_frame_line(frame(12000034)), (12000034, ("0020", "0000000000010020")))
         gl = "12.000034:0020:0024:trace:frametime:wglSwapBuffers hdc 0000000000050021"
         self.assertEqual(fl.parse_frame_line(gl), (12000034, ("0020", "gl")))
-        self.assertEqual(fl.parse_frame_line("noise " + gl + "  ")[0], 12000034)
+        self.assertEqual(fl.parse_frame_line("  " + gl + "  ")[0], 12000034)
+        self.assertEqual(fl.parse_frame_line(gl.replace("0020:0024", "00012345:00abcdef"))[1][0], "00012345")
+        self.assertIsNone(fl.parse_frame_line("1" * 11 + gl[2:]))
+        self.assertIsNone(fl.parse_frame_line("noise " + gl))
+        self.assertIsNone(fl.parse_fps_line("x1.000:0020:0024:trace:fps:f @ approx 30.00fps"))
+        self.assertIsNone(fl.parse_fps_line("1.000:0020:0024:trace:fps:f @ approx %sfps" % ("9" * 11)))
         for bad in (gl[:-20], gl.replace("12.000034", "12.000"), gl + frame(1), frame(5)[:-1] + "zz", ""):
             self.assertIsNone(fl.parse_frame_line(bad), bad)
 
@@ -344,10 +353,65 @@ class FrameLines(unittest.TestCase):
     def test_launcher_windows_and_other_processes_do_not_mix_in(self):
         launcher = presents([33.3] * 1000, start=100.0, pid="0030", hwnd="00000000000A0000")
         game = presents([8.0] * 9000, start=140.0)
-        second = presents([100.0] * 500, start=141.0, hwnd="00000000000B0000")
+        second = presents([100.0] * 500, start=139.0, hwnd="00000000000B0000")
         _f, r = judged(sorted(launcher + game + second, key=lambda x: float(x.split(":")[0])))
         self.assertAlmostEqual(r["avg_fps"], 125, places=1)
         self.assertEqual(r["frames"], 9000)
+
+    def test_a_longer_launcher_does_not_win(self):
+        launcher = presents([10.0] * 60000, start=100.0, pid="0030", hwnd="00000000000A0000")
+        game = presents([20.0] * 5000, start=800.0)
+        brief = presents([5.0] * 7000, start=950.0, hwnd="00000000000B0000")      # 35 s: under a tenth
+        _f, r = judged(launcher + game + brief)
+        self.assertEqual((r["avg_fps"], r["frames"]), (50.0, 5000))
+        old = fps_lines(400, 90.0, start=100.0, pid="0030")
+        _f, r = judged(old + fps_lines(60, 60.0, start=800.0))
+        self.assertEqual(r["avg_fps"], 60.0)
+
+    def test_times_from_the_future_are_refused(self):
+        lines = presents([10.0] * 4000)
+        lines.insert(10, "1" + lines[10])                                   # a digit glued in front
+        f, r = judged(lines + fps_lines(3, 1.0, start=99999.0, pid="0050"), now=6000 * 1000000)
+        self.assertEqual((f.bad, r["source"], r["frames"]), (1, "frametime", 3999))
+        self.assertLess(f.newest, 6000 * 1000000)
+        self.assertNotIn("0050", f.fps)
+
+    def test_wrapped_time_stamps(self):
+        def printed(usec):                                                   # as ntdll computes and prints it
+            p = (usec * 10 * 1000000 + (1 << 63)) % (1 << 64) - (1 << 63)
+            v = abs(p) // 10 ** 7 * (1 if p >= 0 else -1)
+            sec = abs(v) // 1000000 * (1 if v >= 0 else -1)
+            return "%3u.%06u" % (sec % (1 << 32), (v - sec * 1000000) % (1 << 32))
+
+        def rewrite(line):
+            head, rest = line.split(":", 1)
+            return printed(int(head.replace(".", ""))) + ":" + rest
+
+        for days in (8, 15, 25, 50):
+            start = days * 86400
+            lines = [rewrite(x) for x in presents([10.0] * 4000, start=start)]
+            lines += [rewrite(x) for x in fps_lines(3, 100.0, start=start)]
+            f, r = judged(lines, now=(start + 100) * 1000000)
+            self.assertEqual((f.bad, r["source"], r["avg_fps"]), (0, "frametime", 100.0), days)
+            self.assertAlmostEqual(f.newest / 1000000, start + 40, delta=0.01)
+        lines = [rewrite(x) for x in presents([10.0] * 4000, start=15 * 86400)]
+        _f, r = judged(lines, now=40 * 86400 * 1000000)                     # which wrap? cannot be known
+        self.assertEqual(r["source"], None)
+        self.assertIn("10.7 days", r["reason"])
+
+    def test_fps_counters_are_capped(self):
+        f, _r = judged([x for i in range(100) for x in fps_lines(2, 1.0, pid="%04x" % (0x100 + i))])
+        self.assertEqual(len(f.fps), fl.MAX_STREAMS)
+
+    def test_no_interval_over_a_gap(self):
+        f = fl.Frames(0, lambda: NOW)
+        for x in presents([10.0] * 10):
+            f.feed(x)
+        f.gap()
+        for x in presents([10.0] * 10, start=5000.5):
+            f.feed(x)
+        self.assertEqual(next(iter(f.streams.values())).stats.frames, 20)
+        self.assertIsNone(fl.Stats().counts)
 
     def test_swapchain_recreation_and_pauses(self):
         lines = presents([10.0] * 3000) + presents([10.0] * 3000, start=5050.0, swapchain="0x7f00bb00")
@@ -408,10 +472,18 @@ class Follower(unittest.TestCase):
         self.assertEqual(self.tail.read(), ["3"])
         self.add("four is longer than before\n", "w")             # truncated and already longer again
         self.assertEqual(self.tail.read(), ["four is longer than before"])
+        self.assertTrue(self.tail.cut)
+        self.tail.cut = False
+        self.add("half")
+        self.tail.read()
+        self.add("x\n", "w")
+        self.assertEqual(self.tail.read(), ["x"])                 # the old half line is gone
+        self.tail.cut = False
         self.add("late\n")
         os.rename(self.path, self.path + ".1")                    # rotated by renaming
         self.add("new\n")
         self.assertEqual(self.tail.read(), ["late", "new"])
+        self.assertFalse(self.tail.cut)                           # nothing was lost
         os.unlink(self.path)
         self.assertEqual(self.tail.read(), [])
         self.add("again\n")
@@ -442,8 +514,13 @@ class Storage(unittest.TestCase):
             self.addCleanup(os.environ.__setitem__, k, os.environ[k])
             os.environ[k] = v
         self.now = [0.0]
-        self.m = fl.Monitor(clock=lambda: self.now[0], names=Names(), preload=lambda: True,
-                            features=lambda: {"core_split": True, "pause": False})
+        self.preloaded = True
+        self.m = self.monitor()
+
+    def monitor(self):
+        return fl.Monitor(clock=lambda: self.now[0], names=Names(), preload=lambda: True,
+                          features=lambda: {"core_split": True, "pause": False}, now=lambda: NOW,
+                          happened=lambda key, since: self.preloaded)
 
     def play(self, lines, key=(100, 1)):
         self.m.tick({key: 12345})
@@ -465,12 +542,40 @@ class Storage(unittest.TestCase):
         self.play(presents([10.0] * 4000))
         rec = self.stored()[0]
         self.assertEqual((rec["source"], rec["avg_fps"], rec["stutters"]), ("frametime", 100.0, 0))
-        self.assertEqual(rec["features"], {"core_split": True, "cache_split": False, "pause": False, "preload": True})
+        self.assertEqual(rec["features"], {"core_split": True, "cache_split": False, "pause": False, "preload": True,
+                                           "preload_enabled": True})
         row = fl.rows()[0]
         self.assertEqual((row["name"], row["avg"], row["low1"], row["features"]),
                          ("Example Game", "100.0 fps", "100.0 fps", "core split, preload"))
         self.play(presents([20.0] * 2000, start=9000.0), key=(200, 2))     # the first run's lines are still there
         self.assertEqual(self.stored()[1]["avg_fps"], 50.0)
+
+    def test_a_restarted_watcher_stores_nothing_twice(self):
+        self.play(presents([10.0] * 4000))
+        self.m = self.monitor()                                             # remembers nothing
+        self.preloaded = False
+        self.play(presents([20.0] * 2000, start=9000.0))
+        self.assertEqual([s["avg_fps"] for s in self.stored()], [100.0, 50.0])
+        self.assertEqual(fl.rows()[0]["features"], "core split, preload enabled")
+
+    def test_the_gap_of_an_emptied_log_is_no_frame(self):
+        self.m.tick({(1, 1): 12345})
+        path = self.t + "/wine/12345.log"
+        write(path, "".join(x + "\n" for x in presents([10.0] * 10)))
+        self.m.tick({(1, 1): 12345})
+        write(path, "".join(x + "\n" for x in presents([10.0] * 3, start=5000.5)))
+        self.m.tick({(1, 1): 12345})
+        stream = next(iter(self.m.sessions[(1, 1)].frames.streams.values()))
+        self.assertEqual(stream.stats.frames, 13)
+
+    def test_preload_is_seen_in_the_cache_summaries(self):
+        rows = [{"key": "steam-12345+mo2-ab", "last_preload": {"at": 100, "bytes": 5}},
+                {"key": "steam-777", "last_preload": {"at": 100, "bytes": 0}}]
+        with mock.patch.object(fl.norn_cache, "summaries", lambda: rows):
+            self.assertTrue(fl.preloaded("steam-12345", 90))
+            self.assertFalse(fl.preloaded("steam-12345", 110))
+            self.assertFalse(fl.preloaded("steam-1234", 90))
+            self.assertFalse(fl.preloaded("steam-777", 90))
 
     def test_average_only_and_not_measured(self):
         self.play(fps_lines(40, 72.0))

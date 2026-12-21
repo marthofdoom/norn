@@ -42,14 +42,15 @@ def main(argv=None):
     ap.add_argument("log")
     ap.add_argument("--mangohud")
     a = ap.parse_args(argv)
-    frames = fl.Frames()
+    frames = fl.Frames(now=lambda: None)        # the log may be from before a reboot
     with open(a.log, encoding="utf-8", errors="replace") as f:
         for line in f:
             frames.feed(line.rstrip("\n"))
     r = frames.result()
     print("%d frametime lines (%d damaged), %d windows seen, %d fps counters" % (
         frames.lines, frames.bad, len(frames.streams), len(frames.fps)))
-    for (pid, window), (_last, s) in sorted(frames.streams.items(), key=lambda x: -x[1][1].frames):
+    for (pid, window), s in sorted(frames.streams.items(), key=lambda x: -x[1].stats.frames):
+        s = s.stats
         if s.frames:
             print("  process %s window %s: %d frames, %.1f s, %.2f fps" % (pid or "?", window, s.frames, s.total,
                                                                            s.frames / s.total))

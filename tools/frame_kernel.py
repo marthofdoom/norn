@@ -128,7 +128,7 @@ class Detector:
 
     def reset(self):
         self.jobs, self.marks = [], []
-        self.stats = fl.Stats()
+        self.stats = fl.Stats(counts=True)
         self.method = None              # "marker" or "bursts"
         self.last = None                # end of the previous frame
         self.start = None               # start of the current block
@@ -197,7 +197,7 @@ class Detector:
         if by_tid and by_tid.most_common(1)[0][1] >= max(MIN_EVENTS, len(jobs) / MAX_SUBMITS):
             top = by_tid.most_common(2)
             if self.method == "bursts":             # exact markers showed up: what was guessed before is dropped
-                self.stats, self.last, self.conf_sum, self.conf_n = fl.Stats(), None, 0.0, 0
+                self.stats, self.last, self.conf_sum, self.conf_n = fl.Stats(counts=True), None, 0.0, 0
             self.method = "marker"
             times = [t for t, tid in marks if tid == top[0][0]]
             gaps = [b - a for a, b in zip(times, times[1:]) if b - a <= PAUSE_GAP]

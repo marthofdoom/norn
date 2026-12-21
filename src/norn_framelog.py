@@ -11,8 +11,8 @@ the directory). It keeps that file bounded and may replace or truncate it at any
 
 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times. Stutter: a
 frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are pauses
-(loading), not frames. A game has one result per session: that of the window which presented the most frames, so a
-launcher's window does not mix in."""
+(loading), not frames. A game has one result per session: of the windows with enough frames and at least a tenth of
+the longest one's time, the one that started last, so a launcher's window neither wins nor mixes in."""
 # norn-managed-file
 import bisect
 import collections
@@ -34,15 +34,22 @@ STUTTER_WINDOW, STUTTER_FACTOR, STUTTER_EXTRA = 120, 2.0, 0.008
 MIN_FRAMES, MIN_SECONDS = 300, 30
 MIN_WINDOWS = 10                # fps lines' windows (about 1.5 s each) needed for an average
 MAX_BAD = 0.01                  # share of damaged frametime lines above which the lines are not used
-MAX_STREAMS = 32                # windows followed per game
+MAX_STREAMS = 32                # windows, and fps counters, followed per game
+MIN_SHARE = 0.1                 # of the longest window's time, for a later one to be taken instead
+# Wine computes counter * 1000000 in signed 64 bits (counter: 100 ns of CLOCK_MONOTONIC_RAW), so after 10.7 days up
+# the printed microseconds are off by a multiple of 2**64 / 10**7, and half the time negative
+WRAP_TICKS, TICKS = 1 << 64, 10 ** 7
+WRAP_AGE = 86400 * 10 ** 6      # a wrapped line is decoded only if it then is at most this old
 KEEP = 20                       # sessions kept per game
 READ_LIMIT = 16 << 20           # bytes read from a log in one pass
 FEATURES_EVERY = 30             # seconds between looks at which features are applied
-FRAME_RE = re.compile(r"(\d+)\.(\d{6}):((?:[0-9a-f]{4}:)+)trace:frametime:\w+ "
+# the header starts the line: seconds and microseconds, or the two halves of a wrapped (negative) value
+FRAME_RE = re.compile(r"\s*(\d{1,10})\.(\d{10}|\d{6}):((?:[0-9a-f]{4,8}:)+)trace:frametime:\w{1,64} "
                       r"(?:swapchain (?:\(nil\)|(?:0x)?[0-9A-Fa-f]{1,16}) hwnd (\(nil\)|(?:0x)?[0-9A-Fa-f]{1,16})"
                       r"|hdc (?:\(nil\)|(?:0x)?[0-9A-Fa-f]{1,16}))\s*$")
 # "123.456789:0128:012c:trace:fps:win32u_vkQueuePresentKHR 0x7f.. @ approx 59.94fps, total 59.80fps" (OpenGL: no pointer)
-FPS_RE = re.compile(r"(?:(\d+\.\d{3}(?:\d{3})?):)?((?:[0-9a-f]{4}:)*)trace:fps:\S+ (?:(\S+) )?@ approx (\d+(?:\.\d+)?)fps")
+FPS_RE = re.compile(r"\s*(?:(\d{1,10})\.(\d{10}|\d{6}|\d{3}):)?((?:[0-9a-f]{4,8}:)*)trace:fps:\S{1,64} "
+                    r"(?:(\S{1,32}) )?@ approx (\d{1,10}(?:\.\d{1,10})?)fps")
 
 
 def log(msg):
@@ -66,35 +73,66 @@ def wine_log_path(appid):
     return os.path.join(d, "%d.log" % appid)
 
 
+def wine_now():
+    """The clock of Wine's time stamps, in microseconds."""
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) // 1000
+
+
+def stamp(sec, frac):
+    """Microseconds of a header as Wine printed it: "%u.%06u" of a signed value's quotient and remainder."""
+    s, f = (v - (1 << 32) if v >= 1 << 31 else v for v in (int(sec), int(frac)))
+    return s * 1000000 + f
+
+
+def unwrap(t, now):
+    """(true microseconds, "") of a printed time, or (None, "bad") for one that cannot have been written by now and
+    (None, "wrapped") for one that could mean several times. now None: unknown, only unwrapped values are taken."""
+    if now is None:
+        return (t, "") if t >= 0 else (None, "wrapped")
+    k = (now - t) * TICKS // WRAP_TICKS             # whole wraps that fit between the printed value and now
+    true = t + k * WRAP_TICKS // TICKS
+    if k < 0 or true < 0:
+        return None, "bad"
+    if k and now - true > WRAP_AGE:
+        return None, "wrapped"
+    return true, ""
+
+
 def parse_frame_line(line):
-    """(microseconds, (process, window)) of a frametime line, else None. OpenGL swaps of a process count as one
-    window: a game may get a new device context handle for every frame."""
-    m = FRAME_RE.search(line)
+    """(printed microseconds, (process, window)) of a frametime line, else None. OpenGL swaps of a process count as
+    one window: a game may get a new device context handle for every frame."""
+    m = FRAME_RE.match(line)
     if not m or line.count("trace:frametime:") > 1:     # two run together: a frame is missing
         return None
     ids = m.group(3).split(":")
     pid = ids[0] if len(ids) > 2 else ""            # with +pid: process and thread id
-    return int(m.group(1)) * 1000000 + int(m.group(2)), (pid, m.group(4) or "gl")
+    return stamp(m.group(1), m.group(2)), (pid, m.group(4) or "gl")
 
 
 def parse_fps_line(line):
-    """(Wine's time in seconds or None, counter id, fps) of an fps line, else None."""
-    m = FPS_RE.search(line)
+    """(Wine's printed time in seconds or None, counter id, fps) of an fps line, else None."""
+    m = FPS_RE.match(line)
     if not m:
         return None
-    ids = m.group(2).split(":")
+    ids = m.group(3).split(":")
     pid = ids[0] if len(ids) > 2 else ""            # the counter is per process
-    return (float(m.group(1)) if m.group(1) else None, pid or m.group(3) or "gl", float(m.group(4)))
+    if not m.group(1):
+        t = None
+    elif len(m.group(2)) == 3:                      # +timestamp: milliseconds
+        t = float(m.group(1) + "." + m.group(2))
+    else:
+        t = stamp(m.group(1), m.group(2)) / 1000000
+    return (t, pid or m.group(4) or "gl", float(m.group(5)))
 
 
 class Stats:
     """Frame time statistics in bounded memory: a histogram, the stutter window and frames per second of the clock."""
 
-    def __init__(self):
+    def __init__(self, counts=False):
         self.hist = {}                  # bin -> [frames, sum of their times]
         self.frames, self.total, self.stutters = 0, 0.0, 0
         self.recent, self.ordered = collections.deque(), []
-        self.counts = {}                # whole second -> frames; None = unknown
+        self.counts = {} if counts else None    # whole second -> frames; None = unknown
 
     def add(self, dt, end):
         if len(self.recent) >= 30:
@@ -111,7 +149,7 @@ class Stats:
         self.frames += 1
         self.total += dt
         sec = int(end)
-        if self.counts.get(sec, 0) is not None:
+        if self.counts is not None and self.counts.get(sec, 0) is not None:
             self.counts[sec] = self.counts.get(sec, 0) + 1
 
     def low(self, part):
@@ -130,73 +168,120 @@ class Stats:
         return got / spent if spent > 0 else None
 
 
+class Stream:
+    """The frames of one window."""
+
+    def __init__(self, first):
+        self.first = self.last = first  # microseconds
+        self.joined = True              # the interval from the last frame to the next one is a frame
+        self.stats = Stats()
+
+
+class Counter:
+    """The fps lines of one of Wine's counters."""
+
+    def __init__(self):
+        self.first, self.last = None, None      # seconds
+        self.joined = False
+        self.lines = self.windows = 0
+        self.frames = self.seconds = 0.0
+
+
+def latest(items, enough, length):
+    """Of the items with enough data and a fair share of the longest one's time, the one that started last."""
+    longest = max((length(x) for x in items), default=0)
+    return max((x for x in items if enough(x) and length(x) >= MIN_SHARE * longest), key=lambda x: x.first,
+               default=None)
+
+
 class Frames:
     """The lines of one game session. Feed complete lines; result() at the end."""
 
-    def __init__(self, after=0):
+    def __init__(self, after=0, now=wine_now):
         self.after = after              # microseconds: older lines belong to an earlier run
+        self.now = now                  # -> Wine's clock now, or None for a log from another time
         self.newest = 0
-        self.streams = {}               # (process, window) -> [time of its last frame or None, Stats]
-        self.lines = self.bad = 0
-        self.fps = {}                   # counter -> [time of its last line, lines seen, windows, frames, seconds]
+        self.streams = {}               # (process, window) -> Stream
+        self.fps = {}                   # counter -> Counter
+        self.lines = self.bad = self.wrapped = 0
+
+    def gap(self):
+        """Lines may be missing here: the next interval of a window or counter is not one."""
+        for s in list(self.streams.values()) + list(self.fps.values()):
+            s.joined = False
 
     def feed(self, line):
         if "trace:frametime:" in line:
             self.lines += 1
             p = parse_frame_line(line)
-            if p is None:
-                self.bad += 1
-                for s in self.streams.values():
-                    s[0] = None         # a frame may be missing: the next interval is not one
+            t, why = unwrap(p[0], self.now()) if p else (None, "bad")
+            if t is None:
+                if why == "bad":
+                    self.bad += 1
+                else:
+                    self.wrapped += 1
+                self.gap()
                 return
-            t, key = p
             if t <= self.after:
                 return
-            s = self.streams.get(key)
+            s = self.streams.get(p[1])
             if s is None:
                 if len(self.streams) >= MAX_STREAMS:
-                    del self.streams[min(self.streams, key=lambda k: self.streams[k][1].frames)]
-                s = self.streams[key] = [None, Stats()]
-            if s[0] is not None:
-                if t <= s[0]:
+                    del self.streams[min(self.streams, key=lambda k: self.streams[k].stats.frames)]
+                s = self.streams[p[1]] = Stream(t)
+            else:
+                if t <= s.last:
                     return              # repeated (a rewritten log) or damaged
-                if t - s[0] <= PAUSE_GAP * 1000000:
-                    s[1].add((t - s[0]) / 1000000, t / 1000000)
-            s[0] = t
+                if s.joined and t - s.last <= PAUSE_GAP * 1000000:
+                    s.stats.add((t - s.last) / 1000000, t / 1000000)
+            s.last, s.joined = t, True
             self.newest = max(self.newest, t)
         elif "trace:fps:" in line:
             p = parse_fps_line(line)
-            if p is None or p[0] is None or p[0] * 1000000 <= self.after:
+            if p is None or p[0] is None:
                 return
-            t, key, fps = p
-            c = self.fps.setdefault(key, [None, 0, 0, 0.0, 0.0])
-            if c[0] is not None:
-                if t <= c[0]:
-                    return
-                # a counter's first line is meaningless, so the first window ends at its third
-                if c[1] >= 2 and 1.0 < t - c[0] < 5.0:
-                    c[2] += 1
-                    c[3] += fps * (t - c[0])
-                    c[4] += t - c[0]
-            c[0] = t
-            c[1] += 1
-            self.newest = max(self.newest, int(t * 1000000))
+            usec, _why = unwrap(round(p[0] * 1000000), self.now())
+            if usec is None or usec <= self.after:
+                return
+            t, key, fps = usec / 1000000, p[1], p[2]
+            c = self.fps.get(key)
+            if c is None:
+                if len(self.fps) >= MAX_STREAMS:
+                    del self.fps[min(self.fps, key=lambda k: self.fps[k].windows)]
+                c = self.fps[key] = Counter()
+                c.first = t
+            elif t <= c.last:
+                return
+            # a counter's first line is meaningless, so the first window ends at its third
+            elif c.joined and c.lines >= 2 and 1.0 < t - c.last < 5.0:
+                c.windows += 1
+                c.frames += fps * (t - c.last)
+                c.seconds += t - c.last
+            c.last, c.joined = t, True
+            c.lines += 1
+            self.newest = max(self.newest, usec)
 
     def result(self):
         """{"source": "frametime" | "fps" | None, "measured", "reason", and the numbers that source gives}."""
         r = lambda v: None if v is None else round(v, 2)
         damaged = self.bad > MAX_BAD * self.lines
-        main = max((s[1] for s in self.streams.values()), key=lambda s: s.frames, default=None)
-        if main and not damaged and main.frames >= MIN_FRAMES and main.total >= MIN_SECONDS:
+        s = latest(list(self.streams.values()),
+                   lambda s: s.stats.frames >= MIN_FRAMES and s.stats.total >= MIN_SECONDS, lambda s: s.stats.total)
+        if s and not damaged:
+            main = s.stats
             return {"source": "frametime", "measured": True, "reason": "from every presented frame",
                     "frames": main.frames, "duration_s": round(main.total, 1), "avg_fps": r(main.frames / main.total),
                     "low1_fps": r(main.low(0.01)), "low01_fps": r(main.low(0.001)), "stutters": main.stutters}
-        c = max(self.fps.values(), key=lambda c: c[2], default=None)
-        if c and c[2] >= MIN_WINDOWS and c[4] >= MIN_SECONDS:
+        c = latest(list(self.fps.values()), lambda c: c.windows >= MIN_WINDOWS and c.seconds >= MIN_SECONDS,
+                   lambda c: c.seconds)
+        if c:
             return {"source": "fps", "measured": True, "reason": "average only, from Wine's frame counter",
-                    "duration_s": round(c[4], 1), "avg_fps": r(c[3] / c[4])}
-        return {"source": None, "measured": False,
-                "reason": "the frame lines were damaged" if damaged else "too few frame lines"}
+                    "duration_s": round(c.seconds, 1), "avg_fps": r(c.frames / c.seconds)}
+        if self.wrapped > MAX_BAD * self.lines:
+            why = "up for over 10.7 days: Wine's time stamps have wrapped and could not be decoded"
+        else:
+            why = "the frame lines were damaged" if damaged else "too few frame lines"
+        return {"source": None, "measured": False, "reason": why}
 
 
 class Tail:
@@ -205,6 +290,7 @@ class Tail:
     def __init__(self, path):
         self.path, self.fd, self.rest, self.mark = path, None, b"", b""
         self.seen = False               # the file has existed
+        self.cut = False                # it was truncated: lines are missing before the newest ones
 
     def open(self):
         try:
@@ -223,7 +309,7 @@ class Tail:
             pos = os.lseek(self.fd, 0, os.SEEK_CUR)
             if pos and (os.fstat(self.fd).st_size < pos or os.pread(self.fd, len(self.mark), pos - len(self.mark)) != self.mark):
                 os.lseek(self.fd, 0, os.SEEK_SET)
-                self.rest, self.mark = b"", b""
+                self.rest, self.mark, self.cut = b"", b"", True
             parts, size = [], 0
             while size < READ_LIMIT:
                 b = os.read(self.fd, 65536)
@@ -241,7 +327,8 @@ class Tail:
     def read(self):
         if self.fd is None and not self.open():
             return []
-        data = self.rest + self.drain()
+        new_data = self.drain()         # first: a truncation drops what was left of the old line
+        data = self.rest + new_data
         try:
             new, old = os.lstat(self.path), os.fstat(self.fd)
             replaced = (new.st_ino, new.st_dev) != (old.st_ino, old.st_dev)
@@ -288,7 +375,8 @@ def store(key, name, record, d=None):
                              json.dumps({"v": 1, "key": key, "name": name, "sessions": rows[-KEEP:]}).encode())
 
 
-FEATURE_WORDS = {"core_split": "core split", "cache_split": "cache split", "pause": "paused jobs", "preload": "preload"}
+FEATURE_WORDS = {"core_split": "core split", "cache_split": "cache split", "pause": "paused jobs", "preload": "preload",
+                 "preload_enabled": "preload enabled"}
 
 
 def rows(d=None):
@@ -306,7 +394,10 @@ def rows(d=None):
             s, name = data["sessions"][-1], str(data.get("name") or n[:-5])
             ok = bool(s.get("measured"))
             fps = lambda k: "%.1f fps" % s[k] if ok and number(s.get(k)) is not None else "-"
-            feats = [FEATURE_WORDS[k] for k in FEATURE_WORDS if (s.get("features") or {}).get(k)]
+            on = dict(s.get("features") or {})
+            if on.get("preload"):
+                on.pop("preload_enabled", None)
+            feats = [FEATURE_WORDS[k] for k in FEATURE_WORDS if on.get(k)]
             out.append({"name": name, "avg": fps("avg_fps") if ok else "not measured",
                         "low1": fps("low1_fps"), "low01": fps("low01_fps"),
                         "stutters": str(s["stutters"]) if ok and number(s.get("stutters")) is not None else "-",
@@ -315,6 +406,17 @@ def rows(d=None):
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
             continue
     return sorted(out, key=lambda r: r["name"].lower())
+
+
+def preloaded(key, since):
+    """Whether files of this game were preloaded since the given wall time (norn_cache's summaries say)."""
+    for s in norn_cache.summaries():
+        lp = s.get("last_preload")
+        base = str(s.get("key")).split("+")[0]      # without the Mod Organizer 2 instance
+        if (base == key or base.startswith(key + "-")) and isinstance(lp, dict) \
+                and (number(lp.get("bytes")) or 0) > 0 and (number(lp.get("at")) or 0) >= since:
+            return True
+    return False
 
 
 def applied_features():
@@ -327,10 +429,11 @@ def applied_features():
 
 
 class Session:
-    def __init__(self, appid, path, now, after):
+    def __init__(self, appid, path, now, after, clock):
         self.appid, self.start = appid, now
         self.tail = Tail(path)
-        self.frames = Frames(after)
+        self.frames = Frames(after, clock)
+        self.wall = time.time()
         self.features = {}
         self.asked = None
 
@@ -338,12 +441,14 @@ class Session:
 class Monitor:
     """Driven by the watcher's loop: follows the log of every running game and stores a result when it ends."""
 
-    def __init__(self, dry=False, clock=None, names=None, preload=None, features=None):
+    def __init__(self, dry=False, clock=None, names=None, preload=None, features=None, now=None, happened=None):
         self.dry = dry
         self.clock = clock or time.monotonic
         self.names = names
         self.preload = preload or (lambda: norn_cache.load_settings()["enabled"])
         self.features = features or applied_features
+        self.now = now or wine_now
+        self.happened = happened or preloaded
         self.sessions = {}              # reaper (pid, start) -> Session
         self.upto = {}                  # appid -> microseconds already used by a stored session
         self.asking = None
@@ -355,12 +460,29 @@ class Monitor:
         for k, appid in games.items():
             path = wine_log_path(appid)
             if k not in self.sessions and path:
-                self.sessions[k] = Session(appid, path, self.clock(), self.upto.get(appid, 0))
+                self.sessions[k] = Session(appid, path, self.clock(), self.used(appid, path), self.now)
         for s in self.sessions.values():
-            for line in s.tail.read():
-                s.frames.feed(line)
+            self.follow(s)
             if s.tail.seen:
                 self.sample(s)
+
+    def used(self, appid, path):
+        """The newest time of this game's log that is already part of a session, also one of an earlier watcher. It is
+        kept beside the log, which shares its clock: both are gone after a reboot."""
+        try:
+            with open(path[:-4] + ".upto", "rb") as f:
+                v = int(f.read(32))
+        except (OSError, ValueError):
+            v = 0
+        return max(self.upto.get(appid, 0), v if 0 < v <= self.now() else 0)
+
+    def follow(self, s):
+        lines = s.tail.read()
+        if s.tail.cut:
+            s.tail.cut = False
+            s.frames.gap()
+        for line in lines:
+            s.frames.feed(line)
 
     def sample(self, s):
         """Ask now and then, in a thread of its own, which features are applied: the call may take seconds."""
@@ -378,16 +500,21 @@ class Monitor:
 
     def finish(self, k):
         s = self.sessions.pop(k)
-        for line in s.tail.read():
-            s.frames.feed(line)
+        self.follow(s)
         s.tail.close()
         self.upto[s.appid] = max(self.upto.get(s.appid, 0), s.frames.newest)
+        if s.tail.seen and not self.dry:
+            try:
+                norn_cache.write_private(s.tail.path[:-4] + ".upto", b"%d" % self.upto[s.appid])
+            except OSError as e:
+                log("could not note how far the log was read: %s" % e)
         # no log at all: the game was not started through the wrapper, which is not a result
         if self.dry or not s.tail.seen or self.clock() - s.start < MIN_SECONDS:
             return
         record = dict(s.frames.result(), when=int(time.time()),
                       features={f: bool(s.features.get(f)) for f in norn_switches.FEATURES})
-        record["features"]["preload"] = bool(self.preload())
+        record["features"]["preload"] = bool(self.happened(game_key(s.appid), s.wall - 5))
+        record["features"]["preload_enabled"] = bool(self.preload())
         name = (self.names or gp.GameNames()).name(str(s.appid))
         try:
             store(game_key(s.appid), name, record)
