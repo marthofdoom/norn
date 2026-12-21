@@ -11,6 +11,8 @@ def load(name, folder):
     sys.dont_write_bytecode = True          # run with sudo: leave no root-owned files behind
     if os.path.join(ROOT, "src") not in sys.path:
         sys.path.append(os.path.join(ROOT, "src"))
+    if folder == "tools" and name == "frame_kernel":
+        load("norn_framelog", "src")
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, folder, name + ".py"))
         mod = sys.modules[name] = importlib.util.module_from_spec(spec)

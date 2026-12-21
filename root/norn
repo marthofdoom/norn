@@ -7,7 +7,6 @@ no more, otherwise the surplus would also protect browsers, builds etc.
 Optional game mode (only with a valid root-owned /etc/norn.conf): while a game is active it can keep
 background groups on a few CPUs, hold them to a small part of the L3 cache (resctrl) and freeze chosen
 units. All of it is undone when the game ends, on TERM, at start (after a crash) and by --reset.
-With FRAME_TIMES=on it also measures the game's frame times through a tracefs instance of its own (norn_frames.py).
 Without /etc/norn.conf every game mode feature is off. With BACKGROUND_CACHE_WAYS=auto the background share of the L3
 adapts between 1/16 and 1/4 of the ways from the occupancy counters of resctrl; a number keeps it fixed.
 
@@ -17,8 +16,7 @@ Switches: /var/lib/norn/UID.switches (written only by norn-control, root-owned) 
 CACHE_SPLIT and whether the PAUSE list is used. /etc/norn.conf and that file are re-read at every pass when their
 mtime, inode or size changes; a feature turned off is put back by the same restore step as at game end. Every pass
 the helper also writes /run/norn/UID.status (what is configured, supported and applied, and why not).
-Test hooks: TRACEFS (default /sys/kernel/tracing), TRACEFS_FAKE (files are made on write and rmdir removes files),
-            FRAME_DIR (default /run/norn-frames), SWITCH_DIR (default /var/lib/norn), STATUS_REFRESH (seconds between mtime updates of the status file, default 30),
+Test hooks: SWITCH_DIR (default /var/lib/norn), STATUS_REFRESH (seconds between mtime updates of the status file, default 30),
             CG (cgroup root), ONCE (one pass, then exit), TICK (seconds between passes, default 5),
             MEMINFO, STATE_DIR (default /run/norn), PROC (default /proc), RUN_USER (default /run/user),
             CONF (default /etc/norn.conf), CONF_OWNER (uid that must own CONF, default 0),
@@ -32,7 +30,6 @@ Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when tho
 """
 import errno
 import fnmatch
-import importlib.util
 import json
 import os
 import re
@@ -61,10 +58,6 @@ UMOUNT_CMD = E.get("UMOUNT_CMD", "umount")
 EMPTY_CPUSET_FAILS = bool(E.get("EMPTY_CPUSET_FAILS"))
 SYSTEMCTL = E.get("SYSTEMCTL", "systemctl")
 SWITCH_DIR = E.get("SWITCH_DIR", "/var/lib/norn")
-TRACEFS = E.get("TRACEFS", "/sys/kernel/tracing")
-TRACEFS_FAKE = bool(E.get("TRACEFS_FAKE"))
-FRAME_DIR = E.get("FRAME_DIR", "/run/norn-frames")
-FRAME_POLL = 0.5           # seconds between reads of the trace pipe while frame times are measured
 STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 stop_flag = []              # set by the signal handler
 try:
@@ -104,8 +97,7 @@ S = {}                      # persistent state, see load_state
 l3_failed = False           # an L3 attempt failed during this game; not retried until the next one
 R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "status_at": 0.0, "plan": None,
      "l3_retry": False,     # a teardown after a settings change failed: retried every pass before the split is rebuilt
-     "ad": None,            # the adaptive L3 split of this game, see adapt_setup
-     "frames": None}        # the frame time collector: None not loaded yet, False unavailable
+     "ad": None}            # the adaptive L3 split of this game, see adapt_setup
 
 
 def mono():
@@ -209,7 +201,7 @@ def save_state():
 
 # ---- /etc/norn.conf: strict whitelist, never sourced --------------------------------------------
 
-DEFAULT_CONF = {"core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [], "frame_times": False,
+DEFAULT_CONF = {"core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [],
                 "off": ""}      # off: why every feature is off whatever the switches say ("" = the file is usable)
 CPULIST_RE = re.compile(r"^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$")
 PAUSE_RE = re.compile(r"^(system|user):[A-Za-z0-9@_.\\-]+\.service$")
@@ -262,8 +254,8 @@ def load_conf():
             val = val[1:-1].strip()
         if not sep:
             log_once("%s: ignoring line without '=': %.40r" % (CONF, line))
-        elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS", "FRAME_TIMES"):
-            name = key.lower()
+        elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS"):
+            name = {"CORE_SPLIT": "core_split", "CACHE_SPLIT": "cache_split", "SPLIT_GUESTS": "split_guests"}[key]
             if val in ("on", "off"):
                 conf[name] = val == "on"
             else:
@@ -349,7 +341,7 @@ def effective(conf, sw):
     whether the PAUSE list is used. If the file is missing or refused, everything is off whatever the switches say."""
     eff = dict(conf, pause=list(conf["pause"]))
     if conf["off"]:
-        eff.update(core_split=False, cache_split=False, pause=[], frame_times=False)
+        eff.update(core_split=False, cache_split=False, pause=[])
         return eff
     if "CORE_SPLIT" in sw:
         eff["core_split"] = sw["CORE_SPLIT"]
@@ -953,59 +945,6 @@ def l3_tick(conf, cpus):
     adapt_tick()
 
 
-# ---- frame times: norn_frames.py beside this file (in the repository) or in ../libexec (installed) ----------
-
-def load_frames():
-    """The frame time collector, or None when its module is not installed or cannot be loaded."""
-    if R["frames"] is None:
-        here = os.path.dirname(os.path.realpath(__file__))
-        R["frames"] = False
-        for path in (here + "/norn_frames.py", os.path.dirname(here) + "/libexec/norn_frames.py"):
-            if not os.path.isfile(path):
-                continue
-            try:
-                spec = importlib.util.spec_from_file_location("norn_frames", path)
-                mod = importlib.util.module_from_spec(spec)
-                sys.dont_write_bytecode = True
-                spec.loader.exec_module(mod)
-                R["frames"] = mod.Collector(GAMER_UID, FRAME_DIR, TRACEFS, PROC, TRACEFS_FAKE, log)
-            except Exception as e:
-                log("frame times unavailable: %r" % (e,))
-            break
-    return R["frames"] or None
-
-
-def frames_tick(conf, active):
-    fr = load_frames() if conf["frame_times"] or R["frames"] else None
-    if fr:
-        fr.tick(conf["frame_times"], active, {"core_split": bool(S["cpuset"]), "cache_split": bool(S["l3"].get("active")),
-                                              "pause": bool(S["frozen"])})
-    elif conf["frame_times"]:
-        log_once("FRAME_TIMES is on but norn_frames.py is not installed")
-
-
-def frames_stop():
-    """End a running session and remove the trace instance, also one a crashed run left behind."""
-    fr = load_frames()
-    if fr:
-        fr.stop()
-
-
-def wait_for_stop():
-    """Sleep until the next pass, reading the trace pipe meanwhile. True when a stop signal arrived."""
-    until = mono() + TICK
-    while not stop_flag:
-        fr = R["frames"]
-        left = until - mono()
-        if left <= 0:
-            return False
-        if signal.sigtimedwait(STOP_SIGNALS, min(FRAME_POLL, left) if fr and fr.running else left) is not None:
-            return True
-        if fr and fr.running:
-            step(fr.poll)
-    return True
-
-
 # ---- restore (the one path for game end, TERM, --reset and start) -----------------------------------
 
 def dmem_zero(group):
@@ -1051,7 +990,6 @@ def restore_all():
     restore_game()
     step(parents_reset)
     step(guests_restore)
-    step(frames_stop)
 
 
 def remember(f):
@@ -1247,7 +1185,6 @@ def tick(total):
         if S["frozen"] or S["cpuset"] or S["l3"] or l3_failed:
             restore_game()
         write_status(conf, False)
-        frames_tick(conf, False)
         return
     cpus = background_cpus(conf) if conf["core_split"] else None
     reconcile(conf, cpus)
@@ -1258,7 +1195,6 @@ def tick(total):
     if conf["pause"]:
         freeze_tick(conf)
     write_status(conf, True)
-    frames_tick(conf, True)
 
 
 def main(argv):
@@ -1306,7 +1242,7 @@ def main(argv):
             log("tick error: %r" % (e,))
         if ONCE:
             return 0
-        stop = wait_for_stop()
+        stop = signal.sigtimedwait(STOP_SIGNALS, TICK) is not None or bool(stop_flag)
     restore_all()
     remove_status()
     return 0

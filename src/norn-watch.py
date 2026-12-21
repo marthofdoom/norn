@@ -274,7 +274,8 @@ class Watcher:
         except Exception as e:
             log("cache manager error: %r" % (e,))
         try:
-            self.frames.tick()                      # reads two small files; nothing when frame times are off
+            self.frames.tick({key(pid): int(gp.appid(p)) for pid, p in procs.items()
+                              if gp.is_reaper(p) and gp.appid(p).isdigit()})      # reads each game's Wine log
         except Exception as e:
             log("frame times error: %r" % (e,))
         live = {key(p) for p in procs}
@@ -337,6 +338,7 @@ class Watcher:
                     self.unregister(k, what)
         self.clear_signal()
         self.cache.shutdown()
+        self.frames.shutdown()
 
 
 def main():

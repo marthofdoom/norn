@@ -1,39 +1,31 @@
 # norn-managed-file
-"""Frame times of a running game from kernel events, without loading anything into the game or reading its memory.
+"""EXPERIMENTAL, for development only: frame times guessed from kernel events, used by frame-capture.sh and
+frame-analyze.py. Norn itself does not use it: it measures from the game's own frametime trace (norn_framelog.py).
+Nothing is loaded into the game or reads its memory.
 
-The root helper loads this file (tools/ use the same code on captures). It owns one tracefs instance of its own
-(instances/norn), filtered to the threads of the game's processes, with two events:
+It owns a tracefs instance of its own, filtered to the threads of the game's processes, with two events:
   gpu_scheduler/drm_sched_job_queue   a GPU job queued, in the context of the submitting thread
   syscalls/sys_enter_ioctl            filtered in the kernel to the dma-buf sync file import, which Mesa does once
                                       per present when the compositor has no explicit sync
 A frame time is the interval between two present markers where those exist, otherwise between two bursts of GPU
-submissions of the game's main submitting thread. Every result carries a confidence value.
-
-1% low (0.1% low): the frame rate that the slowest 1% (0.1%) of the frames amount to, that is their number divided
-by the sum of their frame times. Stutter: a frame longer than twice the median of the 120 frames before it and at
-least 8 ms longer than that median. Intervals over 1 s (loading, pauses) are not frames.
-"""
-import bisect
+submissions of the game's main submitting thread. The kernel sees no present, so a guess can be wrong by a whole
+factor; it is only believed when it agrees with Wine's own frame counter."""
 import collections
-import json
 import math
 import os
 import re
 import shutil
-import stat
-import time
 
-INSTANCE = "norn"
+import norn_framelog as fl
+
 IMPORT_SYNC_FILE = 0x40086203           # DMA_BUF_IOCTL_IMPORT_SYNC_FILE
 BLOCK_S = 4.0                           # events are judged in stretches of this length
-PAUSE_GAP = 1.0                         # a longer interval is a pause, not a frame
-BIN = 0.00005                           # frame time histogram bin, seconds
+PAUSE_GAP = fl.PAUSE_GAP
+MIN_CONFIDENCE, MAX_DIFF, MIN_WINDOWS = 0.8, 0.03, 10
 MIN_EVENTS = 8
 MAX_SUBMITS = 32                        # more submissions per marker than this: the markers are not the presents
-STUTTER_WINDOW, STUTTER_FACTOR, STUTTER_EXTRA = 120, 2.0, 0.008
 READ_LIMIT = 8 << 20                    # bytes taken from the pipe in one pass
 MAX_PENDING = 200000                    # events waiting for their block; more is treated as lost
-COUNT_SECONDS = 120                     # seconds of per-second frame counts published
 BUFFER_KB = 512                         # per CPU
 
 # the end of the fields before the event name: -TID [CPU] flags TIMESTAMP:  (the thread name before it may hold anything)
@@ -124,49 +116,6 @@ def burst_frames(times):
     return times[:-1], conf
 
 
-class Stats:
-    """Frame time statistics in bounded memory: a histogram, the stutter window and frames per second of the clock."""
-
-    def __init__(self):
-        self.hist = {}                  # bin -> [frames, sum of their times]
-        self.frames, self.total, self.stutters = 0, 0.0, 0
-        self.recent, self.ordered = collections.deque(), []
-        self.counts = {}                # whole second -> frames; None = events were lost in it
-
-    def add(self, dt, end):
-        if len(self.recent) >= 30:
-            med = self.ordered[len(self.ordered) // 2]
-            if dt > STUTTER_FACTOR * med and dt > med + STUTTER_EXTRA:
-                self.stutters += 1
-        self.recent.append(dt)
-        bisect.insort(self.ordered, dt)
-        if len(self.recent) > STUTTER_WINDOW:
-            del self.ordered[bisect.bisect_left(self.ordered, self.recent.popleft())]
-        e = self.hist.setdefault(int(dt / BIN), [0, 0.0])
-        e[0] += 1
-        e[1] += dt
-        self.frames += 1
-        self.total += dt
-        sec = int(end)
-        if self.counts.get(sec, 0) is not None:
-            self.counts[sec] = self.counts.get(sec, 0) + 1
-
-    def low(self, part):
-        """The frame rate of the slowest `part` of the frames, or None when there are too few frames to have one."""
-        if self.frames * part < 1 - 1e-9:
-            return None
-        want = max(1, math.ceil(self.frames * part - 1e-9))
-        got, spent = 0, 0.0
-        for b in sorted(self.hist, reverse=True):
-            n, s = self.hist[b]
-            take = min(n, want - got)
-            got += take
-            spent += s * take / n
-            if got >= want:
-                break
-        return got / spent if spent > 0 else None
-
-
 class Detector:
     """Feed parsed events; keeps Stats and a confidence. One per game session."""
 
@@ -179,7 +128,7 @@ class Detector:
 
     def reset(self):
         self.jobs, self.marks = [], []
-        self.stats = Stats()
+        self.stats = fl.Stats()
         self.method = None              # "marker" or "bursts"
         self.last = None                # end of the previous frame
         self.start = None               # start of the current block
@@ -248,7 +197,7 @@ class Detector:
         if by_tid and by_tid.most_common(1)[0][1] >= max(MIN_EVENTS, len(jobs) / MAX_SUBMITS):
             top = by_tid.most_common(2)
             if self.method == "bursts":             # exact markers showed up: what was guessed before is dropped
-                self.stats, self.last, self.conf_sum, self.conf_n = Stats(), None, 0.0, 0
+                self.stats, self.last, self.conf_sum, self.conf_n = fl.Stats(), None, 0.0, 0
             self.method = "marker"
             times = [t for t, tid in marks if tid == top[0][0]]
             gaps = [b - a for a, b in zip(times, times[1:]) if b - a <= PAUSE_GAP]
@@ -306,7 +255,7 @@ class Tracer:
     """One tracing instance of our own; the global trace buffer and other instances are never written.
     fake (tests): files are created on write and removing the instance removes its tree."""
 
-    def __init__(self, root="/sys/kernel/tracing", name=INSTANCE, fake=False):
+    def __init__(self, root="/sys/kernel/tracing", name="norn-capture", fake=False):
         self.path = "%s/instances/%s" % (root, name)
         self.fake = fake
         self.fd = None
@@ -462,103 +411,63 @@ def find_games(proc="/proc", uid=None):
     return out
 
 
-# ---- the helper's side ------------------------------------------------------------------------
+# ---- the comparison with Wine's frame counter --------------------------------------------------
 
-class Collector:
-    """One session at a time: started when a game is active, published to OUT/UID.json (readable by that user only,
-    numbers only) on every pass, closed when the game ends."""
+class WineWindows:
+    """Collects fps lines with the time they were read and turns them into windows on the monotonic clock."""
 
-    def __init__(self, uid, out="/run/norn-frames", tracefs="/sys/kernel/tracing", proc="/proc", fake=False, log=print):
-        self.uid, self.out, self.proc, self.log = int(uid), out, proc, log
-        self.tracer = Tracer(tracefs, fake=fake)
-        self.det = None
-        self.appid = self.begun = None
-        self.features = {}
-        self.failed = False             # the instance could not be made for this game; not tried again until it ends
+    def __init__(self):
+        self.lines = {}             # counter -> [(tick, fps)]
+        self.offset = None          # monotonic - tick: the smallest seen, the least delayed read
 
-    @property
-    def running(self):
-        return self.det is not None
-
-    def tick(self, enabled, active, features):
-        if not (enabled and active):
-            if self.det is not None:
-                self.stop()
-            self.failed = False
+    def add(self, line, now):
+        p = fl.parse_fps_line(line)
+        if p is None or p[0] is None:
             return
-        games = find_games(self.proc, self.uid)
-        if self.det is not None and self.appid not in games:
-            self.stop()
-        if not games or self.failed:
-            return
-        if self.det is None:
-            appid = max(games, key=lambda a: games[a][0])
-            if not self.tracer.create(games[appid][1]):
-                self.failed = True
-                self.log("frame times: could not set up the trace instance; not measured for this game")
-                return
-            self.appid, self.det, self.begun = appid, Detector(), int(time.clock_gettime(time.CLOCK_MONOTONIC))
-            self.features = {}
-            self.log("frame times: measuring AppId=%d" % appid)
-        else:
-            self.tracer.add_pids(games[self.appid][1])
-        for k, v in features.items():
-            self.features[k] = self.features.get(k, False) or bool(v)
-        self.poll()
-        self.publish("running")
+        tick, key, fps = p
+        self.offset = now - tick if self.offset is None else min(self.offset, now - tick)
+        self.lines.setdefault(key, []).append((tick, fps))
 
-    def poll(self):
-        if self.det is None:
-            return
-        for line in self.tracer.read():
-            self.det.feed(parse_line(line))
-        self.det.advance()
+    def windows(self):
+        """[(start, end, fps)] of the counter with the most lines. Its first line is dropped: it has no start."""
+        if not self.lines:
+            return []
+        rows = max(self.lines.values(), key=len)
+        return [(a[0] + self.offset, b[0] + self.offset, b[1]) for a, b in zip(rows[1:], rows[2:])
+                if 1.0 < b[0] - a[0] < 5.0]
 
-    def stop(self):
-        """End the session, if any, and remove the instance, also one left behind by a crash."""
-        if self.det is not None:
-            self.poll()
-            self.det.advance(final=True)
-            self.publish("ended")
-            self.log("frame times: AppId=%d ended after %d frames" % (self.appid, self.det.stats.frames))
-            self.det = None
-        self.tracer.remove()
 
-    def publish(self, state):
-        counts = self.det.stats.counts
-        upto = int(self.det.upto) - (0 if state == "ended" else 1)
-        if state == "ended" and counts:
-            upto = max(counts) + 1
-        sec0 = upto = max(upto, 0)
-        if counts:
-            upto = max(upto, min(counts))
-            sec0 = upto - COUNT_SECONDS
-            sec0 = max(sec0, min(counts))
-            for k in [k for k in counts if k < upto - COUNT_SECONDS]:
-                del counts[k]
-        d = dict(self.det.result(), v=1, appid=self.appid, session=self.begun, state=state, features=self.features,
-                 sec0=sec0, counts=[counts.get(s, 0) for s in range(sec0, max(sec0, upto))])
-        path = "%s/%d.json" % (self.out, self.uid)
-        try:
-            os.makedirs(self.out, mode=0o755, exist_ok=True)
-            if not stat.S_ISDIR(os.lstat(self.out).st_mode):
-                return
-            os.chmod(self.out, 0o755)
-            tmp = "%s.tmp%d" % (path, os.getpid())
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-            try:
-                try:
-                    os.fchown(fd, self.uid, -1)
-                except PermissionError:
-                    pass                # not root (tests): the file is already ours
-                os.fchmod(fd, 0o400)
-                os.write(fd, (json.dumps(d, sort_keys=True) + "\n").encode())
-            finally:
-                os.close(fd)
-            os.replace(tmp, path)
-        except OSError as e:
-            self.log("frame times: cannot write %s (%s)" % (path, e))
+def compare(counts, windows):
+    """(windows used, our average, Wine's average) over the Wine windows whose every second we counted."""
+    used, ours, wine, span = 0, 0.0, 0.0, 0.0
+    for a, b, fps in windows:
+        frames, ok = 0.0, b > a
+        for sec in range(int(a), int(b) + 1):
+            part = min(b, sec + 1) - max(a, sec)
+            if part <= 0:
+                continue
+            n = counts.get(sec)
+            if n is None:
+                ok = False
+                break
+            frames += n * part
+        if ok and frames > 0:           # a stretch without frames of ours is a pause on both sides or not comparable
+            used += 1
+            ours += frames
+            wine += fps * (b - a)
+            span += b - a
+    return used, ours / span if span else None, wine / span if span else None
+
+
+def judge(summary, comparison):
+    """(believed, reason in words) of a result from kernel events."""
+    if summary.get("confidence", 0) < MIN_CONFIDENCE:
+        return False, "the frames could not be told apart reliably"
+    used, ours, wine = comparison
+    if used >= MIN_WINDOWS and wine:
+        if abs(ours - wine) / wine > MAX_DIFF:
+            return False, "does not agree with Wine's frame counter (%.1f against %.1f fps)" % (ours, wine)
+        return True, "agrees with Wine's frame counter"
+    if summary.get("method") == "marker":
+        return True, "from present markers; no Wine counter to compare with"
+    return False, "no Wine frame counter to check against"

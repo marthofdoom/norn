@@ -1,5 +1,5 @@
-"""Frame times: detection on synthetic traces, the trace instance on a fake tracefs, the Wine comparison and storage.
-Nothing here touches the real tracefs."""
+"""Frame times: Wine's lines, the log follower, storage, and the experimental kernel capture on a fake tracefs.
+Nothing here touches the real tracefs or the system bus."""
 import contextlib
 import io
 import json
@@ -13,12 +13,12 @@ import unittest
 import _path
 import norn_common as gp
 import norn_framelog as fl
-from test_helper import Base, UID, read, wait_for, write
+from test_helper import read, wait_for, write
 
 sys.path.append(os.path.join(_path.ROOT, "tools"))
 from _load import load  # noqa: E402
 
-nf = load("norn_frames", "root")
+nf = load("frame_kernel", "tools")
 T0 = 1000.0
 
 
@@ -77,7 +77,7 @@ class Detection(unittest.TestCase):
         r = det.result()
         self.assertAlmostEqual(r["avg_fps"], fps, delta=fps * tol, msg=r)
         if confident:
-            self.assertGreaterEqual(r["confidence"], fl.MIN_CONFIDENCE, r)
+            self.assertGreaterEqual(r["confidence"], nf.MIN_CONFIDENCE, r)
         return r
 
     def test_one_three_and_eight_submissions_per_frame(self):
@@ -113,16 +113,16 @@ class Detection(unittest.TestCase):
         other = [job(s + 0.004, tid=50, client=9) for s in frame_starts(30, fps=10)]
         self.check(detect(submissions(starts, 3) + other), 60)                         # a small overlay
         r = detect(submissions(starts, 3) + [job(s + 0.009, tid=50, client=9) for s in starts for _ in (0, 1, 2)]).result()
-        self.assertLess(r["confidence"], fl.MIN_CONFIDENCE)
+        self.assertLess(r["confidence"], nf.MIN_CONFIDENCE)
 
     def test_submissions_without_a_pattern_of_bursts_are_not_trusted(self):
         lines = [job(s + p) for s in frame_starts(30) for p in (0.0, 0.0066)]         # twice a frame, far apart
-        self.assertLess(detect(lines).result()["confidence"], fl.MIN_CONFIDENCE)
+        self.assertLess(detect(lines).result()["confidence"], nf.MIN_CONFIDENCE)
         rnd, t, lines = random.Random(3), T0, []
         while t < T0 + 30:
             lines.append(job(t))
             t += rnd.expovariate(200)
-        self.assertLess(detect(lines).result()["confidence"], fl.MIN_CONFIDENCE)
+        self.assertLess(detect(lines).result()["confidence"], nf.MIN_CONFIDENCE)
 
     def test_present_markers_give_the_presented_rate_with_frame_generation(self):
         starts = frame_starts(30)
@@ -131,12 +131,12 @@ class Detection(unittest.TestCase):
         self.assertEqual(r["method"], "marker")
         # without markers only the rendered rate is seen; Wine counts the presented one, so it is rejected
         r = detect(submissions(starts, 3)).result()
-        self.assertFalse(fl.judge(r, (100, 60.0, 120.0))[0])
+        self.assertFalse(nf.judge(r, (100, 60.0, 120.0))[0])
 
     def test_two_presenting_threads(self):
         starts = frame_starts(30)
         lines = [present(s) for s in starts] + [present(s + 0.005, tid=99) for s in starts]
-        self.assertLess(detect(lines).result()["confidence"], fl.MIN_CONFIDENCE)
+        self.assertLess(detect(lines).result()["confidence"], nf.MIN_CONFIDENCE)
 
     def test_rare_imports_are_not_taken_for_presents(self):
         starts = frame_starts(30, fps=120)
@@ -161,12 +161,12 @@ class Detection(unittest.TestCase):
         det.advance(final=True)
         r = det.result()
         self.assertEqual(r["lost"], 500)
-        self.assertLess(r["confidence"], fl.MIN_CONFIDENCE)           # one stretch in eight is far too many
+        self.assertLess(r["confidence"], nf.MIN_CONFIDENCE)           # one stretch in eight is far too many
         self.assertIn(None, det.stats.counts.values())
         self.assertAlmostEqual(r["avg_fps"], 60, delta=1)              # the hole is not counted as a long frame
 
     def test_percentiles_against_known_answers(self):
-        s = nf.Stats()
+        s = fl.Stats()
         times = [0.010] * 989 + [0.020] * 10 + [0.100]
         random.Random(4).shuffle(times)
         for i, dt in enumerate(times):
@@ -175,7 +175,7 @@ class Detection(unittest.TestCase):
         self.assertAlmostEqual(s.low(0.001), 10.0, places=3)
         self.assertAlmostEqual(s.frames / s.total, 1000 / (9.89 + 0.2 + 0.1), places=3)
         self.assertEqual(s.stutters, 1)           # the 20 ms frames are exactly twice the median, not longer
-        small = nf.Stats()
+        small = fl.Stats()
         for i in range(500):
             small.add(0.01, i)
         self.assertIsNone(small.low(0.001))
@@ -202,86 +202,27 @@ class FakeTree(unittest.TestCase):
         for t in tids or (pid,):
             os.makedirs("%s/task/%d" % (d, t), exist_ok=True)
 
-    def collector(self):
-        self.said = []
-        return nf.Collector(os.getuid(), self.t + "/out", self.t + "/tracing", self.proc, True, self.said.append)
-
-    def feed(self, lines):
-        with open(self.inst + "/trace_pipe", "a") as f:
-            f.write("\n".join(lines) + "\n")
-
-    def published(self):
-        with open("%s/out/%d.json" % (self.t, os.getuid())) as f:
-            return json.load(f)
-
-
 class Instance(FakeTree):
     def test_games(self):
         self.assertEqual(nf.find_games(self.proc, os.getuid()), {12345: (1000, {101, 102})})
         self.assertEqual(nf.find_games(self.proc, os.getuid() + 1), {})
 
-    def test_session_from_start_to_end(self):
-        c = self.collector()
-        c.tick(True, True, {"core_split": True, "pause": False})
-        self.assertEqual(read(self.inst + "/set_event_pid").split(), ["101", "102"])
-        self.assertEqual(read(self.inst + "/trace_clock"), "mono")
-        self.assertEqual(read(self.inst + "/events/syscalls/sys_enter_ioctl/filter"), "cmd == 0x40086203")
-        self.assertEqual(read(self.inst + "/events/gpu_scheduler/drm_sched_job_queue/enable"), "1")
-        self.assertFalse(os.path.exists(self.t + "/tracing/trace"))             # the global buffer is left alone
-        self.feed(submissions(frame_starts(30), 3))
-        self.process(103, 101, ["child"])
-        c.tick(True, True, {"core_split": False, "pause": True})
-        self.assertIn("103", read(self.inst + "/set_event_pid").split())
-        d = self.published()
-        self.assertEqual((d["state"], d["appid"], d["features"]), ("running", 12345, {"core_split": True, "pause": True}))
-        self.assertEqual(os.stat("%s/out/%d.json" % (self.t, os.getuid())).st_mode & 0o777, 0o400)
-        self.assertGreater(sum(n or 0 for n in d["counts"]), 1000)
-        c.tick(True, False, {})
-        self.assertFalse(os.path.exists(self.inst))
-        d = self.published()
-        self.assertEqual(d["state"], "ended")
-        self.assertAlmostEqual(d["avg_fps"], 60, delta=0.5)
-
-    def test_off_does_nothing(self):
-        c = self.collector()
-        c.tick(False, True, {})
-        self.assertFalse(os.path.exists(self.inst))
-        self.assertFalse(os.path.exists(self.t + "/out"))
-
-    def test_game_gone_and_switched_off_end_the_session(self):
-        for how in ("off", "gone"):
-            c = self.collector()
-            c.tick(True, True, {})
-            self.assertTrue(os.path.isdir(self.inst))
-            if how == "gone":
-                os.unlink(self.proc + "/100/cmdline")
-                c.tick(True, True, {})
-            else:
-                c.tick(False, True, {})
-            self.assertFalse(c.running)
-            self.assertFalse(os.path.exists(self.inst))
-
-    def test_instance_left_behind_is_replaced_or_removed(self):
-        write(self.inst + "/set_event_pid", "999\n")
-        write(self.inst + "/trace_pipe", "old\n")
-        c = self.collector()
-        c.tick(True, True, {})
+    def test_instance_lifecycle(self):
+        write(self.inst + "/trace_pipe", "old\n")                          # left by a crash
+        t = nf.Tracer(self.t + "/tracing", "norn", fake=True)
+        self.assertTrue(t.create({101, 102}))
         self.assertEqual(read(self.inst + "/set_event_pid").split(), ["101", "102"])
         self.assertEqual(read(self.inst + "/trace_pipe"), "")
-        self.collector().stop()                                 # what a restart and --reset do
+        self.assertEqual(read(self.inst + "/trace_clock"), "mono")
+        self.assertEqual(read(self.inst + "/events/syscalls/sys_enter_ioctl/filter"), "cmd == 0x40086203")
+        self.assertFalse(os.path.exists(self.t + "/tracing/trace"))         # the global buffer is left alone
+        t.add_pids({103})
+        self.assertIn("103", read(self.inst + "/set_event_pid").split())
+        self.assertTrue(t.remove())
         self.assertFalse(os.path.exists(self.inst))
 
-    def test_instance_in_use(self):
-        os.makedirs(self.inst)
-        c = self.collector()
-        c.tracer.remove = lambda: False                         # as the kernel does while another reader holds it
-        c.tick(True, True, {})
-        c.tick(True, True, {})
-        self.assertFalse(c.running)
-        self.assertEqual(len([m for m in self.said if "could not set up" in m]), 1)
-
     def test_never_enabled_without_a_thread_filter(self):
-        t = nf.Tracer(self.t + "/tracing", fake=True)
+        t = nf.Tracer(self.t + "/tracing", "norn", fake=True)
         self.assertFalse(t.create(set()))
         self.assertFalse(os.path.exists(self.inst))
         t.add_pids = lambda tids: False
@@ -326,13 +267,13 @@ class Instance(FakeTree):
 
 class WineCounter(unittest.TestCase):
     def test_lines(self):
-        self.assertEqual(fl.parse_wine_line(wine(12.5, 59.94)), (12.5, "0020", 59.94))
-        self.assertEqual(fl.parse_wine_line("trace:fps:wined3d_swapchain_present 0x1 @ approx 30.00fps, total 1.00fps"),
+        self.assertEqual(fl.parse_fps_line(wine(12.5, 59.94)), (12.5, "0020", 59.94))
+        self.assertEqual(fl.parse_fps_line("trace:fps:wined3d_swapchain_present 0x1 @ approx 30.00fps, total 1.00fps"),
                          (None, "0x1", 30.0))
-        self.assertIsNone(fl.parse_wine_line("err:module:x approx 3fps"))
+        self.assertIsNone(fl.parse_fps_line("err:module:x approx 3fps"))
 
     def test_windows_and_comparison(self):
-        w = fl.WineWindows()
+        w = nf.WineWindows()
         for i in range(21):                     # Wine's tick runs 500 s behind our clock; reads are a little late
             w.add(wine(500 + 1.5 * i, 9999.0 if i == 0 else 60.0), 1000 + 1.5 * i + (0.01 if i == 4 else 0.2))
         w.add(wine(501.0, 10.0, pid="0099"), 1002.0)
@@ -340,110 +281,226 @@ class WineCounter(unittest.TestCase):
         self.assertEqual(len(rows), 19)
         self.assertAlmostEqual(rows[0][0], 1001.51, places=2)
         counts = {s: 60 for s in range(1000, 1040)}
-        used, ours, theirs = fl.compare(counts, rows)
+        used, ours, theirs = nf.compare(counts, rows)
         self.assertEqual(used, 19)
         self.assertAlmostEqual(ours, 60)
         self.assertAlmostEqual(theirs, 60)
         counts[1010] = None
-        self.assertLess(fl.compare(counts, rows)[0], 19)
+        self.assertLess(nf.compare(counts, rows)[0], 19)
 
     def test_judge(self):
         good = {"confidence": 0.9, "method": "bursts"}
-        self.assertTrue(fl.judge(good, (20, 60.0, 61.0))[0])
-        self.assertFalse(fl.judge(good, (20, 60.0, 62.0))[0])          # 3.2% apart
-        self.assertFalse(fl.judge(good, (0, None, None))[0])
-        self.assertTrue(fl.judge(dict(good, method="marker"), (0, None, None))[0])
-        self.assertFalse(fl.judge(dict(good, confidence=0.7), (20, 60.0, 60.0))[0])
+        self.assertTrue(nf.judge(good, (20, 60.0, 61.0))[0])
+        self.assertFalse(nf.judge(good, (20, 60.0, 62.0))[0])          # 3.2% apart
+        self.assertFalse(nf.judge(good, (0, None, None))[0])
+        self.assertTrue(nf.judge(dict(good, method="marker"), (0, None, None))[0])
+        self.assertFalse(nf.judge(dict(good, confidence=0.7), (20, 60.0, 60.0))[0])
 
 
-class Storage(FakeTree):
-    def run_session(self, lines, wine_fps=None):
-        os.environ["NORN_WINE_FPS_DIR"] = self.t + "/wine"
-        state = self.t + "/state"
-        os.environ["NORN_FRAMES_STATE"] = state
-        self.addCleanup(os.environ.__setitem__, "NORN_FRAMES_STATE", _path._iso + "/frames")
-        self.addCleanup(os.environ.__setitem__, "NORN_WINE_FPS_DIR", _path._iso + "/wine-fps")
-        clock = [T0]
+def frame(t, pid="0020", hwnd="0000000000010020", swapchain="0x7f00aa00"):
+    return "%d.%06d:%s:0024:trace:frametime:win32u_vkQueuePresentKHR swapchain %s hwnd %s" % (
+        t // 1000000, t % 1000000, pid, swapchain, hwnd)
 
-        class Names:
-            def name(self, appid):
-                return "Example Game"
 
-        m = fl.Monitor(path="%s/out/%d.json" % (self.t, os.getuid()), clock=lambda: clock[0], names=Names(),
-                       preload=lambda: True)
-        c = self.collector()
-        c.tick(True, True, {"core_split": True})
-        self.feed(lines)
-        c.tick(True, True, {})
-        if wine_fps:
-            write(self.t + "/wine/12345.log",
-                  "".join(wine(T0 + 1.5 * i, wine_fps) + "\n" for i in range(39)))
-            clock[0] = T0 + 1.5 * 38
-        m.tick()
-        c.stop()
-        m.tick()
-        m.tick()
-        path = state + "/steam-12345.json"
+def presents(times_ms, start=5000.0, **kw):
+    """Lines for frames of the given lengths in milliseconds."""
+    t, out = int(start * 1000000), []
+    for ms in [0] + list(times_ms):
+        t += int(round(ms * 1000))
+        out.append(frame(t, **kw))
+    return out
+
+
+def fps_lines(n, fps, start=100.0, pid="0020", digits=6):
+    return ["%.*f:%s:0024:trace:fps:win32u_vkQueuePresentKHR 0x7f00 @ approx %.2ffps, total 1.00fps" % (
+        digits, start + 1.5 * i, pid, 9999.0 if i == 0 else fps) for i in range(n)]
+
+
+def judged(lines, after=0):
+    f = fl.Frames(after)
+    for line in lines:
+        f.feed(line)
+    return f, f.result()
+
+
+class FrameLines(unittest.TestCase):
+    def test_lines(self):
+        self.assertEqual(fl.parse_frame_line(frame(12000034)), (12000034, ("0020", "0000000000010020")))
+        gl = "12.000034:0020:0024:trace:frametime:wglSwapBuffers hdc 0000000000050021"
+        self.assertEqual(fl.parse_frame_line(gl), (12000034, ("0020", "gl")))
+        self.assertEqual(fl.parse_frame_line("noise " + gl + "  ")[0], 12000034)
+        for bad in (gl[:-20], gl.replace("12.000034", "12.000"), gl + frame(1), frame(5)[:-1] + "zz", ""):
+            self.assertIsNone(fl.parse_frame_line(bad), bad)
+
+    def test_percentiles_and_stutters_against_known_answers(self):
+        times = [10.0] * 3950 + [20.0] * 45 + [100.0] * 5
+        random.Random(7).shuffle(times)
+        _f, r = judged(presents(times))
+        self.assertEqual((r["source"], r["frames"], r["stutters"]), ("frametime", 4000, 5))
+        self.assertAlmostEqual(r["avg_fps"], 4000 / 40.9, places=1)
+        self.assertAlmostEqual(r["low1_fps"], 40 / (5 * 0.1 + 35 * 0.02), places=1)
+        self.assertAlmostEqual(r["low01_fps"], 4 / 0.4, places=1)
+
+    def test_launcher_windows_and_other_processes_do_not_mix_in(self):
+        launcher = presents([33.3] * 1000, start=100.0, pid="0030", hwnd="00000000000A0000")
+        game = presents([8.0] * 9000, start=140.0)
+        second = presents([100.0] * 500, start=141.0, hwnd="00000000000B0000")
+        _f, r = judged(sorted(launcher + game + second, key=lambda x: float(x.split(":")[0])))
+        self.assertAlmostEqual(r["avg_fps"], 125, places=1)
+        self.assertEqual(r["frames"], 9000)
+
+    def test_swapchain_recreation_and_pauses(self):
+        lines = presents([10.0] * 3000) + presents([10.0] * 3000, start=5050.0, swapchain="0x7f00bb00")
+        _f, r = judged(lines)
+        self.assertEqual((r["frames"], r["stutters"]), (6000, 0))          # the 20 s between them is a pause
+
+    def test_torn_lines(self):
+        lines = presents([10.0] * 6000)
+        lines[100] = lines[100][:30]
+        lines[2000] = lines[2000][:50] + lines[2001]
+        del lines[2001]
+        f, r = judged(lines)
+        self.assertEqual(f.bad, 1)                                          # the second still ends in a whole line
+        self.assertEqual(r["source"], "frametime")
+        self.assertEqual(r["stutters"], 0)
+        lines = [x[:-30] if i % 20 == 0 else x for i, x in enumerate(presents([10.0] * 6000))]
+        _f, r = judged(lines + fps_lines(30, 100.0))
+        self.assertEqual((r["source"], r["avg_fps"]), ("fps", 100.0))       # too damaged: the average only
+
+    def test_repeated_and_earlier_lines_are_ignored(self):
+        lines = presents([10.0] * 4000)
+        _f, r = judged(lines[:3000] + lines[1000:])                         # a log rewritten with its tail
+        self.assertEqual(r["frames"], 4000)
+        f, r = judged(lines, after=10 ** 12)
+        self.assertFalse(r["measured"])
+
+    def test_fps_only(self):
+        for digits in (3, 6):
+            _f, r = judged(fps_lines(30, 60.0, digits=digits) + fps_lines(5, 10.0, pid="0099"))
+            self.assertEqual((r["source"], r["avg_fps"], r["duration_s"]), ("fps", 60.0, 42.0))
+            self.assertNotIn("low1_fps", r)
+        _f, r = judged(fps_lines(8, 60.0))
+        self.assertEqual((r["measured"], r["source"]), (False, None))
+        self.assertEqual(fl.parse_fps_line("1.000:0020:0024:trace:fps:wglSwapBuffers @ approx 30.00fps, total 1.00fps"),
+                         (1.0, "0020", 30.0))
+
+
+class Follower(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = self.tmp.name + "/5.log"
+        self.tail = fl.Tail(self.path)
+        self.addCleanup(self.tail.close)
+
+    def add(self, text, mode="a"):
+        with open(self.path, mode) as f:
+            f.write(text)
+
+    def test_partial_lines_truncation_and_rotation(self):
+        self.assertEqual(self.tail.read(), [])
+        self.assertFalse(self.tail.seen)
+        self.add("one\ntw")
+        self.assertEqual(self.tail.read(), ["one"])
+        self.add("o\n")
+        self.assertEqual(self.tail.read(), ["two"])
+        self.add("3\n", "w")                                      # truncated, now shorter
+        self.assertEqual(self.tail.read(), ["3"])
+        self.add("four is longer than before\n", "w")             # truncated and already longer again
+        self.assertEqual(self.tail.read(), ["four is longer than before"])
+        self.add("late\n")
+        os.rename(self.path, self.path + ".1")                    # rotated by renaming
+        self.add("new\n")
+        self.assertEqual(self.tail.read(), ["late", "new"])
+        os.unlink(self.path)
+        self.assertEqual(self.tail.read(), [])
+        self.add("again\n")
+        self.assertEqual(self.tail.read(), ["again"])
+
+    def test_links_and_pipes_are_not_opened(self):
+        self.add("x\n")
+        os.rename(self.path, self.path + ".real")
+        os.symlink(self.path + ".real", self.path)
+        self.assertEqual(self.tail.read(), [])
+        os.unlink(self.path)
+        os.mkfifo(self.path)
+        self.assertEqual(self.tail.read(), [])
+
+
+class Names:
+    def name(self, appid):
+        return "Example Game"
+
+
+class Storage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = self.tmp.name
+        os.makedirs(self.t + "/wine")
+        for k, v in (("NORN_WINE_FPS_DIR", self.t + "/wine"), ("NORN_FRAMES_STATE", self.t + "/state")):
+            self.addCleanup(os.environ.__setitem__, k, os.environ[k])
+            os.environ[k] = v
+        self.now = [0.0]
+        self.m = fl.Monitor(clock=lambda: self.now[0], names=Names(), preload=lambda: True,
+                            features=lambda: {"core_split": True, "pause": False})
+
+    def play(self, lines, key=(100, 1)):
+        self.m.tick({key: 12345})
+        if lines is not None:
+            with open(self.t + "/wine/12345.log", "a") as f:
+                f.write("".join(x + "\n" for x in lines))
+        self.now[0] += 60
+        self.m.tick({key: 12345})
+        if self.m.asking:
+            self.m.asking.join()
+        self.m.tick({})
+
+    def stored(self):
+        path = self.t + "/state/steam-12345.json"
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-        d = json.loads(read(path))
-        self.assertEqual(len(d["sessions"]), 1)
-        again = fl.Monitor(path=m.path, names=Names(), preload=lambda: True)      # a restarted watcher
-        again.counts, again.wine, again.last = {}, fl.WineWindows(), m.read_published()
-        again.session = (again.last["session"], again.last["appid"])
-        again.finish()
-        self.assertEqual(len(json.loads(read(path))["sessions"]), 1)
-        return d["sessions"][0], fl.rows(state)[0]
+        return json.loads(read(path))["sessions"]
 
-    def test_measured_and_checked(self):
-        rec, row = self.run_session(submissions(frame_starts(60), 3), 60.0)
-        self.assertEqual((rec["measured"], rec["reason"]), (True, "agrees with Wine's frame counter"))
+    def test_session_and_the_next_one(self):
+        self.play(presents([10.0] * 4000))
+        rec = self.stored()[0]
+        self.assertEqual((rec["source"], rec["avg_fps"], rec["stutters"]), ("frametime", 100.0, 0))
         self.assertEqual(rec["features"], {"core_split": True, "cache_split": False, "pause": False, "preload": True})
-        self.assertEqual((row["name"], row["avg"], row["features"]), ("Example Game", "60.0 fps", "core split, preload"))
+        row = fl.rows()[0]
+        self.assertEqual((row["name"], row["avg"], row["low1"], row["features"]),
+                         ("Example Game", "100.0 fps", "100.0 fps", "core split, preload"))
+        self.play(presents([20.0] * 2000, start=9000.0), key=(200, 2))     # the first run's lines are still there
+        self.assertEqual(self.stored()[1]["avg_fps"], 50.0)
 
-    def test_disagreement_keeps_no_numbers(self):
-        rec, row = self.run_session(submissions(frame_starts(60), 3), 120.0)
-        self.assertFalse(rec["measured"])
-        self.assertNotIn("avg_fps", rec)
-        self.assertEqual((row["avg"], row["low1"], row["stutters"]), ("not measured", "-", "-"))
+    def test_average_only_and_not_measured(self):
+        self.play(fps_lines(40, 72.0))
+        row = fl.rows()[0]
+        self.assertEqual((row["avg"], row["low1"], row["stutters"]), ("72.0 fps", "-", "-"))
+        self.assertIn("average only", row["note"])
+        os.unlink(self.t + "/wine/12345.log")
+        self.play([], key=(200, 2))
+        self.assertEqual(fl.rows()[0]["avg"], "not measured")
+        self.assertNotIn("avg_fps", self.stored()[1])
+
+    def test_no_log_is_no_result(self):
+        self.play(None)
+        self.assertFalse(os.path.exists(self.t + "/state"))
 
     def test_keys(self):
         self.assertEqual(fl.game_key(12345), "steam-12345")
-        self.assertEqual(fl.game_key(3000000000), "shortcut-3000000000" if gp.is_non_steam("3000000000") else "steam-3000000000")
+        self.assertTrue(fl.game_key(3000000000).startswith("shortcut-" if gp.is_non_steam("3000000000") else "steam-"))
 
 
-class Helper(Base):
-    def test_helper_measures_and_cleans_up(self):
-        t = self.tmp.name
-        os.makedirs(t + "/tracing/instances")
-        inst = t + "/tracing/instances/norn"
-        d = t + "/proc/100"
-        for pid, ppid, argv in ((100, 1, "/x/reaper\0SteamLaunch\0AppId=5\0"), (101, 100, "game\0")):
-            d = "%s/proc/%d" % (t, pid)
-            write(d + "/stat", "%d (%s) S %d %s 7\n" % (pid, "reaper" if pid == 100 else "x", ppid, " ".join("0" * 17)))
-            write(d + "/cmdline", argv)
-            os.makedirs("%s/task/%d" % (d, pid))
-        # PROC entries belong to the tester, so the helper runs for the tester's id
-        uid = str(os.getuid())
-        write(self.conf, "FRAME_TIMES=on\n")
-        os.chmod(self.conf, 0o644)
-        sig = "%s/run/%s/norn/game-active" % (t, uid)
-        env = self.env()
-        write(sig, "")
-        pr = subprocess.Popen([sys.executable, "-I", os.path.join(_path.ROOT, "root", "norn"), uid], env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.procs.append(pr)
-        self.assertTrue(wait_for(lambda: os.path.exists(inst + "/trace_pipe")))
-        with open(inst + "/trace_pipe", "a") as f:
-            f.write("\n".join(submissions(frame_starts(20), 1)) + "\n")
-        out = "%s/frames/%s.json" % (t, uid)
-        self.assertTrue(wait_for(lambda: json.loads(read(out))["frames"] > 500))
-        said = self.stop(pr)
-        self.assertFalse(os.path.exists(inst), said)
-        self.assertEqual(json.loads(read(out))["state"], "ended", said)
-        write(inst + "/trace_pipe", "")                            # left by a crash
-        r = self.run_helper("--reset", uid)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(inst))
+class LogTool(unittest.TestCase):
+    def test_against_mangohud(self):
+        ft = load("frame-times", "tools")
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/log", "\n".join(presents([10.0] * 4000)) + "\n")
+            write(t + "/hud.csv", "os,cpu\nx,y\nfps,frametime,elapsed\n" + "100,10.0,1\n" * 500)
+            shown = io.StringIO()
+            with contextlib.redirect_stdout(shown):
+                self.assertEqual(ft.main([t + "/log", "--mangohud", t + "/hud.csv"]), 0)
+        self.assertIn("average: ours +0.0% from MangoHud's", shown.getvalue())
 
 
 if __name__ == "__main__":

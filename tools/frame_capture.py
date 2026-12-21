@@ -1,5 +1,5 @@
 # norn-managed-file
-"""Records, for frame-analyze.py, what the kernel reports about a running Steam game (see frame-capture.sh).
+"""EXPERIMENTAL, development only. Records, for frame-analyze.py, what the kernel reports about a running Steam game (see frame-capture.sh).
 
 It makes one tracefs instance of its own (instances/norn-capture), filtered to the game's threads, with the GPU job
 events and a few graphics ioctls, copies its pipe to a file for the given time and removes the instance again, also
@@ -16,7 +16,7 @@ import time
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 from _load import load
 
-nf = load("norn_frames", "root")
+nf = load("frame_kernel", "tools")
 
 # dma-buf sync file export / import; syncobj fd<->handle, wait, reset, signal, timeline wait, query, transfer,
 # timeline signal, eventfd

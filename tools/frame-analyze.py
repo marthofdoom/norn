@@ -1,21 +1,20 @@
 #!/usr/bin/python3
 # norn-managed-file
-"""Runs Norn's frame detection on a file from frame-capture.sh and prints a verdict.
+"""EXPERIMENTAL, development only. Runs the kernel frame detection on a file from frame-capture.sh and prints a verdict.
 
 Usage: python3 tools/frame-analyze.py CAPTURE [--mangohud LOG.csv]
 The MangoHud log (development comparison only, log_interval=0) should cover the same stretch of play."""
 import argparse
 import collections
-import csv
-import math
 import os
 import sys
 
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 from _load import load
 
-nf = load("norn_frames", "root")
 fl = load("norn_framelog", "src")
+nf = load("frame_kernel", "tools")
+ft = load("frame-times", "tools")
 
 IOCTL_NAMES = {0x40086203: "dma-buf import sync file", 0xc0086202: "dma-buf export sync file",
                0xc01064c1: "syncobj handle to fd", 0xc01064c2: "syncobj fd to handle", 0xc02864c3: "syncobj wait",
@@ -26,7 +25,7 @@ IOCTL_NAMES = {0x40086203: "dma-buf import sync file", 0xc0086202: "dma-buf expo
 
 def read_capture(path):
     """(detector, Wine windows, counts of (thread, what) events, first and last event time)."""
-    det, wine = nf.Detector(), fl.WineWindows()
+    det, wine = nf.Detector(), nf.WineWindows()
     seen = collections.Counter()
     first = last = None
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -55,27 +54,6 @@ def read_capture(path):
     return det, wine.windows(), seen, first, last
 
 
-def mangohud(path):
-    """(average fps, 1% low, frames) of a MangoHud log, with the same definitions as ours."""
-    with open(path, encoding="utf-8", errors="replace", newline="") as f:
-        col, times = None, []
-        for row in csv.reader(f):
-            if col is None:
-                if "frametime" in row:
-                    col = row.index("frametime")
-                continue
-            try:
-                v = float(row[col])
-            except (ValueError, IndexError):
-                continue
-            if 0 < v <= 1000:
-                times.append(v / 1000)
-    if not times:
-        return None
-    worst = sorted(times, reverse=True)[:max(1, math.ceil(len(times) * 0.01))]
-    return len(times) / sum(times), len(worst) / sum(worst), len(times)
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Judge a frame capture.")
     ap.add_argument("capture")
@@ -94,7 +72,7 @@ def main(argv=None):
     fmt = lambda v: "-" if v is None else "%.1f" % v
     print("  average %s fps, 1%% low %s, 0.1%% low %s, %d stutters" % (
         fmt(r["avg_fps"]), fmt(r["low1_fps"]), fmt(r["low01_fps"]), r["stutters"]))
-    comparison = fl.compare(det.stats.counts, windows)
+    comparison = nf.compare(det.stats.counts, windows)
     reference = None
     if comparison[0]:
         reference = comparison[2]
@@ -103,7 +81,7 @@ def main(argv=None):
     else:
         print("Wine frame counter: no usable lines")
     if a.mangohud:
-        m = mangohud(a.mangohud)
+        m = ft.mangohud(a.mangohud)
         if m is None:
             print("MangoHud log: no frame times found")
         else:
@@ -123,7 +101,7 @@ def main(argv=None):
             if round(per) >= 1 and abs(per - round(per)) <= 0.03 * round(per):
                 extra += "  <- possible present marker"
         print("  thread %-7d %-34s %9.1f/s%s" % (tid, what, rate, extra))
-    ok, why = fl.judge(r, comparison)
+    ok, why = nf.judge(r, comparison)
     print("VERDICT: %s: %s." % ("measured" if ok else "not measured", why))
     return 0 if ok else 1
 
