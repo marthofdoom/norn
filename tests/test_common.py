@@ -94,7 +94,7 @@ class Interpreters(unittest.TestCase):
             gp.proc_cwd = saved
 
     def test_suggest(self):
-        p = proc("python3", ["python3", "/opt/app/main.py"], "/usr/bin/python3", pid=1)
+        p = proc("python3", ["python3", "/opt/app/main.py"], "/usr/bin/python3", pid=11)
         self.assertEqual(gp.suggest(p), ("main.py", "/opt/app/main.py"))
         self.assertEqual(gp.suggest(proc("python3", ["python3"], "/usr/bin/python3")), ("", ""))
         self.assertEqual(gp.suggest(proc("w", ["wine64-preloader"], "/usr/bin/wine64-preloader")), ("", ""))
@@ -211,6 +211,51 @@ class Vdf(unittest.TestCase):
     def test_no_steam_at_all(self):
         with tempfile.TemporaryDirectory() as home:
             self.assertEqual(gp.steam_libraries(home), [])
+
+
+def procs_of(*ps):
+    return {p.pid: p for p in ps}
+
+
+class Similar(unittest.TestCase):
+    def setUp(self):
+        self.pw = proc("overlay-pw", exe="/opt/m/overlay-pw", pid=11)
+        self.tray = proc("overlay-tray", exe="/opt/m/overlay-tray", pid=12)
+        self.exact = proc("overlay", exe="/opt/m/overlay", pid=13)
+        self.other = proc("voice", exe="/usr/bin/voice", pid=14)
+        self.py = proc("python3", argv=["python3", "/opt/m/overlay-ui.py"], exe="/usr/bin/python3", pid=15)
+
+    def test_contains_sorted_and_exact_first(self):
+        r = gp.similar("Overlay", procs_of(self.tray, self.pw, self.exact, self.other))
+        self.assertEqual([n for n, _m in r], ["overlay", "overlay-pw", "overlay-tray"])
+
+    def test_dedup_script_interpreter_and_protected(self):
+        dup = proc("overlay-pw", exe="/opt/m/overlay-pw", pid=16)
+        r = gp.similar("overlay", procs_of(self.pw, dup, self.py))
+        self.assertEqual(r, [("overlay-pw", "/opt/m/overlay-pw"), ("overlay-ui.py", "/opt/m/overlay-ui.py")])
+        self.assertEqual(gp.similar("python", procs_of(self.py)), [])
+        prot = proc("systemd", exe="/usr/lib/systemd/systemd", pid=17)
+        self.assertEqual(gp.similar("systemd", procs_of(prot)), [])
+        self.assertEqual(gp.similar("", procs_of(self.pw)), [])
+
+    def test_collector_state_hint_limited_to_two(self):
+        cfg = tempfile.TemporaryDirectory()
+        os.environ["NORN_CONFIG"] = os.path.join(cfg.name, "c.json")
+        try:
+            gp.save([{"name": "Overlay", "match": "Overlay", "enabled": True},
+                     {"name": "Voice", "match": "voice", "enabled": True}])
+            more = proc("overlay-zz", exe="/opt/m/overlay-zz", pid=8)
+            c = gp.Collector(gp.GameNames(cfg.name))
+            c.scan = lambda: procs_of(self.pw, self.tray, more, self.other)
+            c.cgroup_of = lambda pid: "/user.slice/other"
+            c.service_active = lambda user, unit: True
+            c.gamemode = lambda: (True, set(), 0)
+            d = c.collect()
+            self.assertEqual(d["running"], {"voice"})
+            self.assertEqual(d["similar"], {"Overlay": ["overlay-pw", "overlay-tray"]})
+        finally:
+            del os.environ["NORN_CONFIG"]
+            cfg.cleanup()
 
 
 class CollectorGrouping(unittest.TestCase):

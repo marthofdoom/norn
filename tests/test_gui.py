@@ -36,6 +36,15 @@ class Fake:
                 "svc_user": None, "slice_ram": None, "slice_vram": None, "protect": None, "running": set(), "rows": []}
 
 
+def fake_scan(*specs):
+    out = {}
+    for i, (comm, exe) in enumerate(specs, 100):
+        p = gp.Proc()
+        p.pid, p.ppid, p.start, p.comm, p.argv, p.exe, p.nice, p.rss = i, 1, 1, comm, [exe], exe, 0, 1
+        out[i] = p
+    return out
+
+
 @unittest.skipUnless(HAVE_QT, "PyQt6 not installed")
 class Gui(unittest.TestCase):
     @classmethod
@@ -101,6 +110,70 @@ class Gui(unittest.TestCase):
         pump(100)
         w.hide()
         self.assertFalse(w.timer.isActive())
+        w.close()
+
+
+    def typed(self, text, scan, action):
+        """Type text with the picker replaced by a scripted answer: action(dlg) runs instead of exec()."""
+        w = self.gui.Win(Fake())
+        w.scan = lambda: scan
+        seen = []
+        orig = self.gui.PickerDialog.exec
+
+        def fake_exec(dlg):
+            seen.append(dlg)
+            return action(dlg)
+        self.gui.PickerDialog.exec = fake_exec
+        try:
+            w.entry.setText(text)
+            w.on_typed()
+        finally:
+            self.gui.PickerDialog.exec = orig
+        return w, seen
+
+    SIM = (("overlay-pw", "/opt/m/overlay-pw"), ("overlay-tray", "/opt/m/overlay-tray"))
+
+    def test_typed_similar_found_and_chosen(self):
+        def choose(dlg):
+            self.assertEqual(dlg.search.text(), "Overlay")
+            dlg.view.setCurrentItem(dlg.view.topLevelItem(0))
+            return self.gui.QDialog.DialogCode.Accepted
+        w, seen = self.typed("Overlay", fake_scan(*self.SIM), choose)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([c["match"] for c in w.comps], ["/opt/m/overlay-pw"])
+        w.close()
+
+    def test_typed_similar_kept_as_typed(self):
+        def keep(dlg):
+            dlg.keep_typed()
+            return self.gui.QDialog.DialogCode.Accepted
+        w, _ = self.typed("Overlay", fake_scan(*self.SIM), keep)
+        self.assertEqual([c["match"] for c in w.comps], ["Overlay"])
+        w.close()
+
+    def test_typed_similar_cancelled_adds_nothing(self):
+        w, _ = self.typed("Overlay", fake_scan(*self.SIM), lambda d: self.gui.QDialog.DialogCode.Rejected)
+        self.assertEqual(w.comps, [])
+        self.assertEqual(w.entry.text(), "Overlay")
+        w.close()
+
+    def test_typed_none_similar_or_exact_adds_without_dialog(self):
+        for text, scan in (("Zebra", fake_scan(*self.SIM)), ("overlay-pw", fake_scan(*self.SIM))):
+            w, seen = self.typed(text, scan, lambda d: self.fail("dialog must not open"))
+            self.assertEqual(seen, [])
+            self.assertEqual([c["match"] for c in w.comps], [text])
+            w.close()
+            gp.save([])
+
+    def test_state_text_names_at_most_two(self):
+        w = self.gui.Win(Fake())
+        w.add_companion("Overlay", "Overlay")
+        w.add_companion("Tool", "tool")
+        w.show_running({"tool"}, {"Overlay": ["overlay-pw", "overlay-tray", "overlay-zz"]})
+        self.assertEqual(w.list.topLevelItem(0).text(2), "not running (similar: overlay-pw, overlay-tray)")
+        self.assertEqual(w.list.topLevelItem(1).text(2), "running")
+        w.show_running(set(), {})
+        self.assertEqual(w.list.topLevelItem(0).text(2), "not running")
         w.close()
 
 

@@ -37,8 +37,9 @@ class Worker(QObject):
 
 
 class PickerDialog(QDialog):
-    def __init__(self, parent, scan=gp.scan):
+    def __init__(self, parent, scan=gp.scan, prefill="", hint=""):
         super().__init__(parent)
+        self.keep = False       # "Keep typed name" was pressed
         self.setWindowTitle("Pick a running process")
         self.resize(560, 480)
         self.search = QLineEdit(placeholderText="Filter", clearButtonEnabled=True)
@@ -63,10 +64,20 @@ class PickerDialog(QDialog):
         buttons.rejected.connect(self.reject)
         self.search.textChanged.connect(self.refilter)
         self.view.itemActivated.connect(lambda *_: self.accept())
+        if prefill:
+            keep = buttons.addButton("Keep typed name", QDialogButtonBox.ButtonRole.ActionRole)
+            keep.clicked.connect(self.keep_typed)
+            self.search.setText(prefill)
         lay = QVBoxLayout(self)
+        if hint:
+            lay.addWidget(QLabel(hint, wordWrap=True))
         lay.addWidget(self.search)
         lay.addWidget(self.view)
         lay.addWidget(buttons)
+
+    def keep_typed(self):
+        self.keep = True
+        self.accept()
 
     def refilter(self, q):
         q = q.lower()
@@ -86,6 +97,7 @@ class Win(QMainWindow):
         self.resize(980, 700)
         self.comps, self.cstat = gp.load()
         self.busy = False
+        self.scan = gp.scan     # used on the UI thread only for the typed-add hint
         self.generation = 0     # bumped on every config change; results collected before it are dropped
         self.timer = QTimer(self)
         self.timer.setInterval(REFRESH_MS)
@@ -224,18 +236,22 @@ class Win(QMainWindow):
         elif d["cstat"] == "ok" and d["comps"] != self.comps:
             self.comps = d["comps"]
             self.rebuild_comps()
-        self.show_running(d["running"])
+        self.show_running(d["running"], d.get("similar"))
 
     # ---- companion list -----------------------------------------------------------------
     def set_note(self, extra=""):
         self.note.setText((extra + "\n" if extra else "") + NOTE)
 
-    def show_running(self, running):
+    def show_running(self, running, similar=None):
+        similar = similar or {}
         self.list.blockSignals(True)
         for i, c in enumerate(self.comps):
             it = self.list.topLevelItem(i)
             if it is not None:
-                it.setText(2, "running" if c["match"] in running else "not running")
+                m = c["match"]
+                sim = similar.get(m)
+                it.setText(2, "running" if m in running else
+                           ("not running (similar: %s)" % ", ".join(sim[:2]) if sim else "not running"))
         self.list.blockSignals(False)
 
     def rebuild_comps(self):
@@ -289,7 +305,20 @@ class Win(QMainWindow):
         self.rebuild_comps()
 
     def on_typed(self, *_):
-        t = self.entry.text()
+        t = self.entry.text().strip()
+        if not t:
+            return
+        if "/" not in t and not gp.is_interpreter(t):
+            procs = self.scan()
+            if not any(gp.matches(t, p) for p in procs.values()) and gp.similar(t, procs):
+                dlg = PickerDialog(self, lambda: procs, prefill=t, hint=(
+                    "Nothing running is called exactly \"%s\". Choose the program, or keep the typed name." % t))
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                if not dlg.keep and dlg.chosen():
+                    self.add_companion(*dlg.chosen())
+                    self.entry.clear()
+                    return
         self.add_companion(t, t)
         self.entry.clear()
 

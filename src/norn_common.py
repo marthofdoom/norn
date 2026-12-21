@@ -410,6 +410,27 @@ def suggest(p):
     return ("", "") if is_interpreter(out[1]) else out
 
 
+def similar(text, procs):
+    """Running processes whose exe, argv[0], script or comm basename merely contains text (case-insensitive):
+    deduplicated suggest() results (name, match), exact name matches first, then alphabetical. Only a hint
+    for the user; matching itself stays exact. Interpreters and protected processes are skipped."""
+    t = (text or "").strip().lower()
+    if not t or "/" in t or is_interpreter(t):
+        return []
+    out = {}
+    for p in procs.values():
+        if is_protected(p):
+            continue
+        sc = resolved_script(p)
+        names = [base(p.exe), base(p.argv[0]) if p.argv else "", p.comm] + ([base(sc)] if sc else [])
+        if not any(n and t in n.lower() and not is_interpreter(n) for n in names):
+            continue
+        name, match = suggest(p)
+        if match:
+            out.setdefault((name, match), matches(text.strip(), p) or out.get((name, match), False))
+    return sorted(out, key=lambda k: (not out[k], k[0].lower(), k[1]))
+
+
 def systemctl_active(user, unit):
     cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", unit]
     try:
@@ -480,6 +501,9 @@ class Collector:
                         roots[pid] = ("Companion", c["name"])
                         break
         d["running"] = {c["match"] for c in comps if any(matches(c["match"], p) for p in procs.values())}
+        d["similar"] = {c["match"]: [n for n, _m in similar(c["match"], procs)][:2]
+                        for c in comps if c["match"] not in d["running"]}
+        d["similar"] = {k: v for k, v in d["similar"].items() if v}
 
         memo1, memo2 = {}, {}
 

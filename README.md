@@ -75,6 +75,9 @@ is kept. The reclaim and swap settings return to normal at the next boot.
   manifest in any library show as "Steam game (AppId N)".
 - A companion rule that names only an interpreter (python, bash, java, wine ...) is refused. For script apps
   use the script's path; path rules also match the script argument.
+- Name rules match whole names only, so "Overlay" does not match `overlay-pw`. When a typed name matches
+  nothing running but something similar is running, the window offers those programs, and an entry that is
+  not running shows "not running (similar: ...)".
 - The root service writes cgroup files directly. On stop (and in `ExecStopPost`, which also covers a kill)
   it puts back what it wrote: memory protection and CPU weight of the user groups go to the defaults (0 and
   100), and guest values go back to what they were when it first changed them (kept in
