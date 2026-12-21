@@ -131,7 +131,7 @@ class Plan(Base):
         p = self.make(self.proton("GE-Proton10-34"))
         self.assertIn(b"WINE_CPU_TOPOLOGY", p["env"])
         self.assertEqual(p["env"][b"WINEDEBUG"], b"-all,+microsecs,+pid,+fps")
-        self.assertEqual(p["frames"], (self.tmp + "/run/norn/wine-fps/42.log", (b":fps:", b":frametime:")))
+        self.assertEqual(p["frames"], (self.tmp + "/run/norn/wine-fps/42.log", (b":trace:fps:", b":trace:frametime:")))
 
     def test_frametime_only_when_the_build_has_the_channel(self):
         argv = self.proton("GE-Proton11-1")
@@ -210,17 +210,19 @@ class Plan(Base):
         r2, w2 = os.pipe()
         fps = b"12.000001:0020:0024:trace:fps:f 0x1 @ approx 59.94fps, total 60.01fps\n"
         ft = b"12.000002:0020:0024:trace:frametime:f 16683\n"
-        os.write(w, b"hello\n" + fps + ft + b"bye no newline")
+        os.write(w, b"hello\n" + fps + b"game:fps: 60 trace:frametime\n" + ft + b"bye no newline")
         os.close(w)
         os.mkdir(self.tmp + "/frames")
         path = self.tmp + "/frames/frames.log"
         nlr.pump(r, w2, path, nlr.MARKERS)
-        self.assertEqual(os.read(r2, 1000), b"hello\nbye no newline")
+        self.assertEqual(os.read(r2, 1000), b"hello\ngame:fps: 60 trace:frametime\nbye no newline")
         with open(path, "rb") as f:
             self.assertEqual(f.read(), fps + ft)
         for _ in range(3):
             nlr.write_frames(path, b"x" * (nlr.FRAMES_MAX // 2 + 1))
         self.assertEqual(sorted(os.listdir(self.tmp + "/frames")), ["frames.log", "frames.log.1"])
+        nlr.write_frames(path, b"x" * (nlr.FRAMES_MAX + 1))
+        self.assertEqual(os.path.getsize(path), 0)                             # rotated: the new file is there
         self.assertLess(os.path.getsize(path), nlr.FRAMES_MAX + 1)
         for fd in (r, r2, w2):
             os.close(fd)
@@ -323,6 +325,45 @@ class Exec(Base):
                         "n.main([sys.executable, '-c', 'import os;print(os.environ[\"MY\"], "
                         "len(os.sched_getaffinity(0)))'])\n" % cpus[0])
         self.assertEqual(r.stdout, "kept %d\n" % len(cpus), r.stderr)
+
+    def test_slow_frametime_search_costs_only_the_channel(self):
+        """A win32u.so that never answers: the real time limit strikes inside the search."""
+        root = sysfs(self.tmp + "/sys", cores=4)
+        put(self.tmp + "/launch.json", '{"layout": "physical", "measure_frames": true}')
+        put(self.tmp + "/GE/version", "1 GE-Proton10-34\n")
+        put(self.tmp + "/GE/proton", "")
+        so = self.tmp + "/GE/files/lib/wine/x86_64-unix/win32u.so"
+        os.makedirs(os.path.dirname(so))
+        os.mkfifo(so)
+        r = self.script("real = n.make_plan\n"
+                        "n.make_plan = lambda a, e: real(a, e, %r, %r)\n"
+                        "os.sched_getaffinity = lambda pid: set(range(8))\n"
+                        "os.sched_setaffinity = lambda pid, cpus: None\n"
+                        "n.start_filter = lambda *a: None\n"
+                        "new = n.prepare([%r, 'run'], {b'SteamAppId': b'7', b'XDG_RUNTIME_DIR': %r})\n"
+                        "print(new[b'WINE_CPU_TOPOLOGY'].decode(), new[b'WINEDEBUG'].decode())\n"
+                        % (root, self.tmp + "/launch.json", self.tmp + "/GE/proton", os.fsencode(self.tmp + "/run")))
+        self.assertEqual(r.stdout, "4:0,1,2,3 -all,+microsecs,+pid,+fps\n", r.stderr)
+        self.assertFalse(os.path.exists(self.tmp + "/cache/norn/wine-channels.json"))
+
+    # The stub as first shipped. Installed copies are never refreshed by upgrades: never edit this text.
+    STUB_V1 = """#!/bin/sh
+# norn-managed-file
+norn_p=/usr/bin/python3 norn_l="@LIB@/norn_launch.py" norn_s=0
+while read -r norn_k norn_v; do [ "$norn_k" = SigIgn: ] && norn_s=$norn_v; done </proc/$$/status
+"$norn_p" -I -B "$norn_l" --check >/dev/null 2>&1 && exec "$norn_p" -I -B "$norn_l" --sigign "$norn_s" "$@"
+exec "$@"
+"""
+
+    def test_first_stub_still_drives_the_current_program(self):
+        put(self.tmp + "/v1", self.STUB_V1.replace("@LIB@", SRC))
+        show = ["grep", "^SigIgn", "/proc/self/status"]
+        def run(cmd):
+            return self.run_it(["sh", "-c", "trap '' PIPE; exec \"$@\"", "sh"] + cmd)
+        self.assertEqual(run(["sh", self.tmp + "/v1"] + show).stdout, run(show).stdout)
+        r = self.run_it(["sh", self.tmp + "/v1"] + SHOW + self.ARGS)
+        args, _debug, _my, mark = json.loads(r.stdout)
+        self.assertEqual((args, mark), (self.ARGS, "1"), r.stderr)            # "1": through the program, not around it
 
     def test_exec_error_falls_back_to_the_shell(self):
         path = self.tmp + "/no shebang"

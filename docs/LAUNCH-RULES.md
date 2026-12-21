@@ -69,7 +69,8 @@ With `"measure_frames": true` (off by default), and only for a known Proton buil
 
 - `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
   plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
-  remembered in `~/.cache/norn/wine-channels.json`). No public build examined has it.
+  remembered in `~/.cache/norn/wine-channels.json`; a search that runs out of time adds no `+frametime` that once
+  and is not remembered). No public build examined has it.
 - If your own `WINEDEBUG` turns anything on (any entry other than a switch-off such as `-all` or `fixme-all`, `+fps`
   included), nothing is measured for that launch, so your log never changes. The Launch page says so when the
   setting is in the game's launch options.
@@ -83,7 +84,8 @@ With `"measure_frames": true` (off by default), and only for a known Proton buil
 
 ### Interface for readers
 
-`$XDG_RUNTIME_DIR/norn/wine-fps/<AppId>.log` holds Wine's raw lines containing `:fps:` or `:frametime:`, unchanged,
+`$XDG_RUNTIME_DIR/norn/wine-fps/<AppId>.log` holds Wine's raw lines containing `:trace:fps:` or `:trace:frametime:`,
+unchanged,
 for example `1234.567890:0020:0024:trace:fps:win32u_vkQueuePresentKHR 0x... @ approx 59.94fps, total 60.01fps`
 (the time is Wine's performance counter in seconds, then process and thread). The file is emptied when the game
 starts. Beyond 1 MiB it is renamed to `<AppId>.log.1` (replacing the previous one) and a new file is started, so
@@ -123,7 +125,7 @@ Norn were removed. Options without `%command%` that start with `-` or `+` are ga
 
 `norn-run` is a shell stub: if Python or Norn's files are missing or broken it runs the command unchanged. Its
 preparation is limited to 1 second; on any failure, including of the final `exec`, the command is run unchanged
-(by `/bin/sh` if need be). Ignored and blocked signals are passed on as inherited. `NORN_DISABLE=1` in the launch options bypasses it. Uninstalling keeps a
+(by `/bin/sh` if need be). Ignored signals are passed on as inherited. `NORN_DISABLE=1` in the launch options bypasses it. Uninstalling keeps a
 pass-through stub while any launch options still name it.
 
 Settings: `~/.config/norn/launch.json`

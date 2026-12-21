@@ -16,7 +16,7 @@ KNOWN_MAJORS = (9, 10, 11)          # Proton versions whose scripts were read; a
 FAMILIES = (("ge", r"GE-Proton(\d+)-\d+"), ("cachyos", r"cachyos-(\d+)\.0-\d+(?:-slr)?"),
             ("umu", r"UMU-Proton-(\d+)\.0-\w+"), ("valve", r"(?:proton|experimental)-(\d+)\.0-[\w-]+"))
 FRAMES_MAX = 1 << 20                # the raw frame log is rotated to <name>.1 beyond this
-MARKERS = (b":fps:", b":frametime:")    # lines holding one of these belong to the frame log
+MARKERS = (b":trace:fps:", b":trace:frametime:")    # lines holding one of these belong to the frame log
 FRAMETIME_CHANNEL = b"\xffframetime\0"        # how Wine lays out the channel: a flags byte, then the name
 # Python changes these when it starts (or we do), and exec would pass the change on to the game
 CHANGED_SIGNALS = (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGALRM)
@@ -141,7 +141,17 @@ def cache_path():
 
 def has_frametime(directory):
     """Whether this Proton's win32u.so has the "frametime" debug channel. Searched once per build (path, size and
-    modification time), then remembered."""
+    modification time), then remembered. Running into the time limit here means "no" for this start only: nothing
+    is remembered, and the rest of the preparation goes on under a new limit."""
+    try:
+        return _search_frametime(directory)
+    except _Late:
+        if signal.getsignal(signal.SIGALRM) is _late:
+            _arm(LIMIT_S / 2)
+        return False
+
+
+def _search_frametime(directory):
     libs = []
     try:
         for lib in os.listdir(os.path.join(directory, "files")):
@@ -252,6 +262,8 @@ def write_frames(path, lines):
         size = f.tell()
     if size > FRAMES_MAX:
         os.replace(path, path + ".1")
+        with open(path, "ab"):
+            pass                                # readers find the new file at once
 
 
 def _write_all(fd, data):
@@ -361,6 +373,12 @@ def _late(*_):
         raise _Late()
 
 
+def _arm(seconds):
+    global _armed
+    _armed = True
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+
 def std_fds_open():
     try:
         for fd in (0, 1, 2):
@@ -376,8 +394,7 @@ def prepare(argv, env):
     global _armed
     signal.signal(signal.SIGALRM, _late)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-    _armed = True
-    signal.setitimer(signal.ITIMER_REAL, LIMIT_S)
+    _arm(LIMIT_S)
     p = make_plan(argv, env)
     add = dict(p["env"])
     if p["frames"]:
