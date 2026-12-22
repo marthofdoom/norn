@@ -26,6 +26,10 @@ curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.1/deck-ins
 
 After installing, the same script is `/var/lib/norn-app/deck-install.sh`.
 
+The end of an installation, and `proton status`, list the installed games that have their own Proton setting in Steam
+and so do not follow the default, and count such non-Steam entries. The list is for information: no game's setting is
+changed.
+
 ## Questions
 
 All are asked before the first change, then a summary and `Install now? [Y/n]`.

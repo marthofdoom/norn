@@ -8,6 +8,7 @@ src/norn_cli.py	/var/lib/norn-app/norn_cli.py	0644	root
 src/norn_common.py	/var/lib/norn-app/norn_common.py	0644	root
 src/norn_data.py	/var/lib/norn-app/norn_data.py	0644	root
 src/norn_framelog.py	/var/lib/norn-app/norn_framelog.py	0644	root
+src/norn_ftring.py	/var/lib/norn-app/norn_ftring.py	0644	root
 src/norn_health.py	/var/lib/norn-app/norn_health.py	0644	root
 src/norn_launch.py	/var/lib/norn-app/norn_launch.py	0644	root
 src/norn_layout.py	/var/lib/norn-app/norn_layout.py	0644	root

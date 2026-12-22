@@ -38,10 +38,17 @@ On the Steam Deck `core_split`, `cache_split`, `pause` and `ram_cache` are not a
 `unknown`), `game_active`, `games` (`[{appid, name}]`), `features` (name to `{on, supported, applied, reason}` for
 `core_split`, `cache_split`, `pause`, `ram_cache`, `frame_times`, `sd_readahead`, `sd_write_limit`, `sd_preload`),
 `protected_mib` (number or null), `game_scopes`,
-`companion_scopes`. Exit 3 when `helper` is not `ok`; the object is still printed.
+`companion_scopes`. Exit 3 when `helper` is not `ok`; the object is still printed. Each entry of `games` also has
+`frames`, see below.
 
 `games`: `games` (`[{appid, name, shortcut, cores, running}]`, `cores` is `default`, `all`, `physical` or a number),
-`default_cores`.
+`default_cores`. A running game also has `frames`.
+
+`frames`: `state` is `measured`, `waiting` (not enough frames yet: 300 and 30 s are needed), `off` (`frame_times` is
+off), `unavailable` (this Proton does not provide frame times), `not_proton` or `no_data` (the watcher has reported
+nothing). With `measured`: `source` (`frametime`: from every present call; `fps`: Wine's counter, average only),
+`avg_fps`, `lost` (records read too late) and, with `frametime`, `low1_fps`, `low01_fps`, `stutters`. The numbers are
+those of the session so far.
 
 `storage`: `games` (`[{appid, name, location, size_bytes, wait_percent, reason, sessions}]`, `location` is `card`,
 `internal` or `unknown`; `sessions` is `[{when, duration_s, wait_percent, reason}]`), `space`
@@ -52,6 +59,10 @@ On the Steam Deck `core_split`, `cache_split`, `pause` and `ram_cache` are not a
 `options`: `appid`, `entries` (`[{name, shortcut, current, proposed, reason, applied}]`).
 
 `companion list`: `companions` (`[{name, match, enabled}]`), `file` (`ok`, `missing`, `corrupt`).
+
+`proton status`: the installer's object; `own_games` (`[{appid, name, proton}]`) lists the installed games that have a
+Proton setting of their own and so do not follow the default, `own_non_steam` is the number of non-Steam entries with
+one. Nothing changes a game's setting.
 
 `doctor`: `version`, `rows` (`[{id, item, status, found, todo}]`, plus `marked` on the rows of the health check).
 

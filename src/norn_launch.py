@@ -18,6 +18,8 @@ FAMILIES = (("ge", r"GE-Proton(\d+)-\d+"), ("cachyos", r"cachyos-(\d+)\.0-\d+(?:
 FRAMES_MAX = 1 << 20                # the raw frame log is rotated to <name>.1 beyond this
 MARKERS = (b":trace:fps:", b":trace:frametime:")    # lines holding one of these belong to the frame log
 FRAMETIME_CHANNEL = b"\xffframetime\0"        # how Wine lays out the channel: a flags byte, then the name
+# what a win32u.so with the frame-time interface holds (not the file's magic: the compiler splits that in 32-bit code)
+INTERFACE_MARK = b"PROTON_FRAMETIME_DIR"
 # Python changes these when it starts (or we do), and exec would pass the change on to the game
 CHANGED_SIGNALS = (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGALRM)
 _armed = False                      # the time limit may raise only while this is set
@@ -140,19 +142,24 @@ def cache_path():
     return os.path.join(base, "norn", "wine-channels.json")
 
 
-def has_frametime(directory):
-    """Whether this Proton's win32u.so has the "frametime" debug channel. Searched once per build (path, size and
-    modification time), then remembered. Running into the time limit here means "no" for this start only: nothing
-    is remembered, and the rest of the preparation goes on under a new limit."""
+def has_interface(directory):
+    """Whether this Proton's win32u.so publishes frame times by itself (the frame-time interface)."""
+    return _marks(directory)[1]
+
+
+def _marks(directory):
+    """(the "frametime" debug channel, the interface) of this Proton's win32u.so files. Searched once per build (path, size and modification time), then remembered. Running into
+    the time limit here means "no" for this start only: nothing is remembered, and the rest of the preparation goes on
+    under a new limit."""
     try:
-        return _search_frametime(directory)
+        return _search_marks(directory)
     except _Late:
         if signal.getsignal(signal.SIGALRM) is _late:
             _arm(LIMIT_S / 2)
-        return False
+        return False, False
 
 
-def _search_frametime(directory):
+def _search_marks(directory):
     libs = []
     try:
         for lib in os.listdir(os.path.join(directory, "files")):
@@ -160,22 +167,24 @@ def _search_frametime(directory):
             if lib.startswith("lib") and os.path.isdir(wine):
                 libs += [os.path.join(wine, a, "win32u.so") for a in os.listdir(wine) if a.endswith("-unix")]
     except OSError:
-        return False
+        return False, False
     try:
         with open(cache_path(), encoding="utf-8") as f:
             cache = dict(json.load(f))
     except (OSError, ValueError, TypeError):
         cache = {}
-    found, changed = False, False
+    found, published, changed = False, False, False
     for so in sorted(libs):
         try:
             st = os.stat(so)
             key = [st.st_mtime_ns, st.st_size]
-            if not isinstance(cache.get(so), list) or cache[so][:2] != key:
+            if not isinstance(cache.get(so), list) or cache[so][:2] != key or len(cache[so]) < 4:
                 with open(so, "rb") as f:
-                    cache[so] = key + [FRAMETIME_CHANNEL in f.read()]
+                    data = f.read()
+                cache[so] = key + [FRAMETIME_CHANNEL in data, INTERFACE_MARK in data]
                 changed = True
             found = found or cache[so][2] is True
+            published = published or cache[so][3] is True
         except (OSError, IndexError):
             continue
     if changed:
@@ -187,7 +196,7 @@ def _search_frametime(directory):
             os.replace(tmp, cache_path())
         except OSError:
             pass
-    return found
+    return found, published
 
 
 def own_winedebug(value):
@@ -199,14 +208,18 @@ def own_winedebug(value):
 
 def winedebug_with_fps(env, proton):
     """The new WINEDEBUG value (bytes) that adds the frame channels, or None when the user's own choice or log
-    would be touched: a WINEDEBUG of theirs that turns anything on is never added to."""
+    would be touched: a WINEDEBUG of theirs that turns anything on is never added to. None also for a Proton with the
+    frame-time interface, which needs nothing added."""
+    channel, interface = _marks(proton["dir"])       # one search: each has its own share of the time limit
+    if interface:
+        return None
     if nonzero(env.get(b"PROTON_LOG", b"")):
         return None                             # Proton sends Wine's output to the user's log file then
     settings = _read(os.path.join(proton["dir"], "user_settings.py"))
     if b"WINEDEBUG" in settings or b"PROTON_LOG" in settings:
         return None
     channels = [b"microsecs", b"pid", b"fps"]
-    if has_frametime(proton["dir"]):
+    if channel:
         channels.append(b"frametime")
     cur = env.get(b"WINEDEBUG")
     if cur is None:

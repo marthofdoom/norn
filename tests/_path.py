@@ -18,3 +18,6 @@ os.environ["NORN_CACHE_CONFIG"] = _iso + "/cache.json"
 os.environ["NORN_CACHE_DIR"] = _iso + "/cache"
 os.environ["NORN_FRAMES_STATE"] = _iso + "/frames"
 os.environ["NORN_WINE_FPS_DIR"] = _iso + "/wine-fps"
+# never the real frame-time directory, and never the user's own launch settings
+os.environ["PROTON_FRAMETIME_DIR"] = _iso + "/frametime"
+os.environ["NORN_LAUNCH_CONFIG"] = _iso + "/launch.json"

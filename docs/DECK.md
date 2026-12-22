@@ -15,7 +15,10 @@ game is a scope `app.slice/app-steam-app<AppId>-<pid>.scope`, gamescope is in `s
 
 Everything is recorded first and put back when the game ends, on `norn off`, when the service stops, at the next start
 after a crash and by `norn --reset`. No `dmem` file is written (SteamOS's own `dmemcg-booster` handles video memory).
-The core split, cache split, job pausing and the RAM cache are not available. SD card options (all off by default) are
+The core split, cache split, job pausing and the RAM cache are not available. `norn set frame_times on` measures games on a
+Proton with the frame-time interface without any launch option (README, "Frame times"); `norn status` shows the running
+game's numbers. `norn doctor` does not ask `kscreen-doctor` about variable refresh rate in Gaming Mode or without a
+display (it would crash there). SD card options (all off by default) are
 described in [CLI.md](CLI.md#sd-card).
 
 The Deck's `norn@.service` and `norn-watch.service` also state the layout (`Environment=NORN_LAYOUT=scopes`). With it,

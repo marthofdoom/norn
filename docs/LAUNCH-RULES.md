@@ -15,7 +15,7 @@ With nothing configured, `norn-run` changes nothing about the game. Synchronisat
 | NTsync, fsync, esync | sets nothing |
 | Wayland, HDR | sets nothing |
 | `WINE_CPU_TOPOLOGY` + affinity | only when you choose a core layout |
-| `WINEDEBUG=+fps` | only with `measure_frames` |
+| `WINEDEBUG=+fps` | only with `measure_frames`, on a Proton without the frame-time interface |
 | DXVK, VKD3D, shader caches, MangoHud | sets nothing |
 | `gamemoderun` | neither adds nor removes it |
 
@@ -65,8 +65,17 @@ With nothing configured, `norn-run` changes nothing about the game. Synchronisat
   which includes DXVK and VKD3D
   ([dlls/win32u/vulkan.c](https://github.com/ValveSoftware/wine/blob/proton_11.0/dlls/win32u/vulkan.c), `TRACE_ON(fps)`).
 
-With `"measure_frames": true` (off by default; the "Measure frame rates" box on the Launch page), and only for a known
-Proton build:
+With `"measure_frames": true` (off by default; the "Measure frame rates" box on the Launch page):
+
+A Proton with the frame-time interface (a `win32u.so`, x86_64 or i386, that holds the string `PROTON_FRAMETIME_DIR`)
+publishes present times by itself, and `norn-run` adds nothing to `WINEDEBUG` for it. The watcher creates
+`/dev/shm/proton-frametime-<uid>/` (mode 0700), or the folder `PROTON_FRAMETIME_DIR` names in its environment, reads
+the files there about once a second and removes the folder when measuring is switched off. It opens them read-only,
+reads only those of processes in a running game's process tree, and removes those of processes that have ended. The
+format is in Proton's `docs/FRAMETIME.md`. No launch option is needed. Where several processes or windows present, the
+running game's numbers are those of the one with the most frames in the last five seconds.
+
+For other known Proton builds:
 
 - `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
   plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
