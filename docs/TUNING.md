@@ -21,7 +21,8 @@ confirmed with a real game.
   under `gaming.slice` holding Steam's reaper (desktop; Steam itself shares it there, so it is limited too in a trial).
 
 Everything is read from outside the game: `/proc/PID/task/*/{stat,schedstat}`, `/proc/PID/status`, `/proc/stat`, sysfs
-and the frame log. Nothing is attached to the game, loaded into it or read from its memory.
+and the frame log. Nothing is attached to the game or loaded into it. Reading a process's name and command line (as
+`ps` does) is allowed; `environ`, `mem` and `maps` contents of a game are not.
 
 ## Layouts
 
@@ -34,8 +35,9 @@ cores), and the reason is shown.
 A layout of your own for the game (or for all games) in `norn game` / the Launch page, `taskset` in the launch options,
 an affinity set by anything else, or `WINE_CPU_TOPOLOGY` in the launch environment turns tuning off for it. That variable
 is the only thing looked for, once, in `/proc/PID/environ` of Proton's start script (for a game without one: Steam's
-reaper and launch wrapper). The environment of a Windows process, wineserver or wine-preloader is never read, because
-that is the game's memory. So a `WINE_CPU_TOPOLOGY` that a Proton fix sets inside Proton is not seen.
+reaper), after checking that the process's name and start time are still the same. The environment of a Windows process,
+wineserver or wine-preloader is never read, because that is the game's memory. So a `WINE_CPU_TOPOLOGY` that a Proton fix
+sets inside Proton is not seen. If the start script's environment is there but cannot be read, `auto` tries nothing.
 
 ## Trials
 
@@ -66,13 +68,16 @@ at exactly two points, after 18 and after 36 valid pairs (3 and 6 sessions or mo
 level of 0.02 / (3 measures x k x 2 looks), so at most 2 % false changes per game. It is kept when at least one measure
 has both a median improvement of at least 5 % (1 % low), 10 % (pacing) or 30 % fewer stutters and a p below that level,
 and nothing else suffers: median average frame rate at least 98 %, 1 % low at least 98 %, pacing at least 95 %, stutters
-not significantly more often (the same signed-rank test, one-sided, p below 0.05). If no measure is clearly better at 18 pairs it goes on to 36, unless the median gain is under
+not both over 1.1 times plus 2 and significantly more often (the same signed-rank test, one-sided, p below 0.05), and
+never over 1.5 times plus the number of pairs (rare large bursts, which the test does not see). If no measure is clearly better at 18 pairs it goes on to 36, unless the median gain is under
 2 % (1 % low and pacing, and not 30 % fewer stutters): then, and after 36, the default stays.
 
 Ending early only ever rejects, which cannot add false changes: after 6 pairs with the 1 % low more than 9 % worse and
 p < 0.05, or after 3 trials in which the candidate ran under 75 % of the default's frame rate.
 
-A decision is per game build, Proton version and CPU: it holds until one of them changes, or `norn tune reset`. A kept
+A decision is per game build, Proton version, CPU and CPU scheduler: it holds until the build, Proton or CPU changes, or
+`norn tune reset`. The scheduler is the `sched_ext` one by name and version (`lavd_1.1.3`) or `none`; each keeps its own
+results, and a change during a session throws the running pair away and continues with the other's. A kept
 layout is applied from the 4th minute of each session while frames arrive.
 
 Simulated rates (`python3 tests/tune_sim.py 500`) are a check of the method, not of real games. There a 10 % better

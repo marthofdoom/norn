@@ -26,6 +26,13 @@ def pair(low=1.0, s=1):
     return {"d": GOOD["d"], "c": dict(GOOD["d"], low1=40 * low), "s": s}
 
 
+LAUNCH = [(90, 555, "python3", True)]
+
+
+def stat_line(pid, comm, start):
+    return "%d (%s) S %s %d\n" % (pid, comm, " ".join(["1"] * 18), start)
+
+
 def put(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -45,6 +52,16 @@ def fake_sys(root, cores=4, smt=2, groups=1):
         put("%s/cpu%d/cache/index0/level" % (base, c), "3")
         put("%s/cpu%d/cache/index0/size" % (base, c), "32768K")
         put("%s/cpu%d/cache/index0/shared_cpu_list" % (base, c), ",".join(map(str, sorted(members))))
+
+
+# (name, verdict for a candidate with better lows, (default, candidate) stutters of pair i)
+STUTTERS = (
+    ("the same 1 per block", "kept", lambda i: (1, 1)),
+    ("20, and one more in half the blocks", "kept", lambda i: (20, 20 + i % 2)),
+    ("0, but 10 in every 5th candidate block", "rejected", lambda i: (0, 10 if i % 5 == 4 else 0)),
+    ("1, but 30 more in every 6th", "rejected", lambda i: (1, 31 if i % 6 == 5 else 1)),
+    ("bursts alike in both arms", "kept", lambda i: (31 if i % 6 == 2 else 1, 31 if i % 6 == 5 else 1)),
+)
 
 
 class Statistics(unittest.TestCase):
@@ -70,9 +87,20 @@ class Statistics(unittest.TestCase):
     def test_clearly_more_stutters_hold_a_better_layout_back_but_chance_does_not(self):
         def rows(extra):
             return [dict(GOOD, c=dict(GOOD["c"], stutters=3 + e)) for e in extra]
-        self.assertEqual(nt.judge(rows([1] * 12 + [0] * 6)), ("rejected", "better in one measure, worse in another"))
+        self.assertEqual(nt.judge(rows([3] * 12 + [0] * 6)), ("rejected", "better in one measure, worse in another"))
         self.assertEqual(nt.judge(rows([2, -1, 1, -2, 1, -1] * 3 ))[0], "kept")
         self.assertEqual(nt.judge(rows([3] * 7 + [-2] * 11))[0], "kept")
+
+    def test_the_reviewers_stutter_patterns(self):
+        def verdict(pattern, n):
+            rows = []
+            for i in range(n):
+                a, b = pattern(i)
+                rows.append(dict(GOOD, d=dict(GOOD["d"], stutters=a), c=dict(GOOD["c"], stutters=b)))
+            return nt.judge(rows)[0]
+        for name, want, pattern in STUTTERS:
+            for n in (nt.PAIRS, nt.PAIRS_MAX):
+                self.assertEqual(verdict(pattern, n), want, (name, n))
 
     def test_an_unclear_first_look_goes_on_to_the_second(self):
         maybe = [pair(1.2)] * 11 + [pair(0.8)] * 7           # a median gain of 20 %, but much against it
@@ -242,6 +270,7 @@ class World(unittest.TestCase):
         fake_sys(t + "/sys")
         os.makedirs(t + "/group")
         put(t + "/proc/cpuinfo", "model name\t: Fake CPU\n")
+        put(t + "/proc/90/stat", stat_line(90, "python3", 555))
         self.request = t + "/run/tune-request"
         self.saved = (gp.steam_libraries, gp.steam_roots)
         gp.steam_libraries = gp.steam_roots = lambda home=None: []
@@ -252,6 +281,7 @@ class World(unittest.TestCase):
         self.clock, self.rng = 1000.0, random.Random(3)
         self.how, self.works, self.sessions = "auto", True, 0
         self.other = None           # a restriction someone else set
+        self.delay, self.since = 0, None    # seconds until a requested layout is in force
         self.asked = []             # seconds into the session at which a layout was requested
         self.sampler = FakeSampler()
 
@@ -277,12 +307,15 @@ class World(unittest.TestCase):
         what all its frame times are multiplied by then."""
         self.sessions += 1
         tuner = tuner or self.tuner()
-        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], [90])}
+        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], LAUNCH)}
         start, t = self.clock, self.clock
         tuner.tick(games)
         lag = None
         while self.clock < start + seconds:
             layout = self.layout()
+            if layout and self.delay:
+                self.since = self.clock if self.since is None else self.since
+                layout = layout if self.clock - self.since >= self.delay else None
             put(self.tmp.name + "/group/cpuset.cpus.effective",
                 "0-3\n" if layout == "cores" and self.works else "0-7\n")
             # the process's own affinity follows the cgroup, one tick late as with the real helper
@@ -391,7 +424,7 @@ class Sessions(World):
 
     def known(self, *candidates):
         """A record with these candidates already chosen, as of an earlier session."""
-        context = nt.context("20", ["game"], self.tmp.name + "/proc")
+        context = nt.context("20", ["game"], self.tmp.name + "/proc", self.tmp.name + "/sys")
         nt.save_record("steam-20", {"v": 1, "key": "steam-20", "appid": "20", "name": "G", "context": context,
                                     "candidates": [dict({"reason": "", "strikes": 0, "pairs": [], "of": len(candidates),
                                                          "cpus": [0], "status": "pending"}, **c)
@@ -451,10 +484,10 @@ class Sessions(World):
         self.assertEqual(opened, [self.tmp.name + "/proc/90/environ"])
         self.assertTrue(self.asked)                 # nothing found: trials as before
 
-    def test_launch_processes_are_the_proton_script_else_reaper_and_wrapper(self):
+    def test_launch_processes_are_the_proton_script_else_the_reaper(self):
         def p(pid, ppid, *argv):
             x = gp.Proc()
-            x.pid, x.ppid, x.argv, x.comm = pid, ppid, list(argv), os.path.basename(argv[0])[:15]
+            x.pid, x.ppid, x.argv, x.comm, x.start = pid, ppid, list(argv), os.path.basename(argv[0])[:15], pid * 10
             return x
         reaper = p(1, 0, "/s/reaper", "SteamLaunch", "AppId=620", "--", "/c/proton", "waitforexitandrun", "g.exe")
         wrapper = p(2, 1, "/s/steam-launch-wrapper", "--", "/c/proton", "waitforexitandrun", "g.exe")
@@ -462,11 +495,86 @@ class Sessions(World):
         wine = [p(4, 3, "/c/files/bin/wineserver"), p(5, 3, "/c/files/bin/wine-preloader", "g.exe"),
                 p(6, 3, "Z:\\g\\g.exe"), p(7, 6, "C:\\windows\\system32\\services.exe")]
         procs = {x.pid: x for x in [reaper, wrapper, script] + wine}
-        self.assertEqual(nt.launch_processes(procs, 1), [3])
-        del procs[3]
-        native = p(8, 2, "/g/game")
-        procs = {1: reaper, 2: wrapper, 8: native}
-        self.assertEqual(sorted(nt.launch_processes(procs, 1)), [1, 2])
+        self.assertEqual(nt.launch_processes(procs, 1), [(3, 30, "python3", True)])
+        procs = {1: reaper, 2: wrapper, 8: p(8, 2, "/g/game")}
+        self.assertEqual(nt.launch_processes(procs, 1), [(1, 10, "reaper", False)])
+
+    def test_a_process_number_that_was_reused_is_not_opened(self):
+        put(self.tmp.name + "/proc/90/environ", "WINE_CPU_TOPOLOGY=4:0,1,2,3\0")
+        for comm, start in (("python3", 556), ("g.exe", 555)):
+            put(self.tmp.name + "/proc/90/stat", stat_line(90, comm, start))
+            t = self.tuner()
+            t.game = nt.Game(1, "20", 100, 0)
+            self.assertEqual(t.environment(LAUNCH), "", (comm, start))
+            self.assertEqual(t.game.looked, set())
+        put(self.tmp.name + "/proc/90/stat", stat_line(90, "python3", 555))
+        self.assertIn("WINE_CPU_TOPOLOGY", t.environment(LAUNCH))
+
+    def test_an_unreadable_start_script_environment_stops_trials_and_is_said_once(self):
+        os.makedirs(self.tmp.name + "/proc/90/environ")          # open() fails, though the process is there
+        said, saved = [], nt.log
+        nt.log = said.append
+        nt._logged.clear()
+        try:
+            self.finish(self.play(900))
+        finally:
+            nt.log = saved
+        self.assertEqual(self.asked, [])
+        self.assertEqual(sum(m.startswith("AppId=20: the environment") and "cannot be read" in m for m in said), 2)
+
+    def test_a_layout_may_take_a_while_to_be_in_force(self):
+        self.known({"layout": "cores", "status": "kept"})
+        self.delay = 15
+        t = self.play(600)
+        self.assertNotIn("did not take effect", t.state)
+        self.assertEqual(self.layout(), "cores")
+
+    def scx(self, name):
+        put(self.tmp.name + "/sys/kernel/sched_ext/state", "enabled\n" if name else "disabled\n")
+        put(self.tmp.name + "/sys/kernel/sched_ext/root/ops", (name or "") + "\n")
+
+    def test_the_scheduler_is_read_by_name_and_version(self):
+        sys_root = self.tmp.name + "/sys"
+        self.assertEqual(nt.scheduler(sys_root), "none")
+        for ops, name in (("lavd_1.1.3_x86_64_unknown_linux_gnu", "lavd_1.1.3"), ("simple", "simple"),
+                          ("rusty_1.0.4", "rusty_1.0.4")):
+            self.scx(ops)
+            self.assertEqual(nt.scheduler(sys_root), name)
+        self.scx(None)
+        self.assertEqual(nt.scheduler(sys_root), "none")
+
+    def test_results_under_another_scheduler_are_kept_apart(self):
+        self.known({"layout": "cores", "status": "kept"})
+        t = self.play(600)
+        self.assertEqual(self.layout(), "cores")
+        self.scx("lavd_1.1.3_x86_64_unknown_linux_gnu")
+        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], LAUNCH)}
+        t.tick(games)                                            # same session: the other context from here on
+        self.assertIsNone(self.layout())
+        r = t.game.record
+        self.assertEqual((r["context"]["sched"], r.get("candidates")), ("lavd_1.1.3", None))
+        self.assertEqual(r["schedulers"]["none"]["candidates"][0]["status"], "kept")
+        self.finish(t)
+        d = nt.details(self.record())
+        self.assertEqual([o["scheduler"] for o in d["other_schedulers"]], ["none"])
+        self.assertIn("CPU scheduler: lavd_1.1.3", nt.report(d))
+        self.scx(None)
+        back = self.tuner()
+        back.tick(games)                                         # a new session takes up the right results at once
+        self.assertEqual((back.game.record["context"]["sched"], back.game.record["candidates"][0]["status"]),
+                         ("none", "kept"))
+        self.finish(self.play(600))                              # back: what was kept there is used again
+        self.assertEqual(self.record()["candidates"][0]["status"], "kept")
+        self.assertIn("lavd_1.1.3", self.record()["schedulers"])
+
+    def test_a_change_of_scheduler_ends_the_running_pair(self):
+        self.known({"layout": "cores"})
+        t = self.play(200)                      # inside the first pair
+        self.assertIsNotNone(t.game.pair)
+        self.scx("lavd_1.1.3")
+        t.tick({(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], LAUNCH)})
+        self.assertEqual((t.game.pair, t.game.block, self.layout()), (None, None, None))
+        self.assertEqual(t.game.record["schedulers"]["none"]["candidates"][0]["pairs"], [])
 
     def test_an_unavailable_candidate_is_passed_over(self):
         self.known({"layout": "nobg"}, {"layout": "cores"})          # no core split: nobg cannot be tried
@@ -533,7 +641,7 @@ class Sessions(World):
 
     def test_frames_stopping_and_the_end_of_the_game_drop_the_request(self):
         t = self.play(300)
-        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], [90])}
+        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], LAUNCH)}
         for _ in range(100):
             self.play_more = t
             if self.layout():
