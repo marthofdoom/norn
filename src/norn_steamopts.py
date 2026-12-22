@@ -402,7 +402,7 @@ class Options:
         os.makedirs(d, mode=0o700, exist_ok=True)
         user = os.path.basename(os.path.dirname(os.path.dirname(path)))
         for n in range(1000):
-            p = os.path.join(d, "%s-%03d-%s-localconfig.vdf" % (time.strftime("%Y%m%d-%H%M%S"), n, user))
+            p = os.path.join(d, "%s-%03d-%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), n, user, os.path.basename(path)))
             try:
                 fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:

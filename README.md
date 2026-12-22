@@ -184,6 +184,34 @@ exception is a user systemd drop-in with exactly the same settings as ours, whic
 copy. A failed step is named in the final message and the service is only enabled when both the helper and
 its unit were written by the installer.
 
+## Steam Deck (early test version)
+
+**Untested on real hardware.** For SteamOS 3.9 or later, without a window. In a terminal, as your normal user (set a
+password with `passwd` first if you never did):
+
+```
+curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.0/deck-install.sh | bash
+```
+
+(The address names a version on purpose: GitHub's `releases/latest` skips pre-releases, and all releases so far are.)
+
+It asks a few questions, shows what it will do, and then:
+
+- installs Norn's services (system files in `/var/lib/norn-app` and `/etc`, using `sudo`; the read-only system partition
+  stays as it is) and your own part in `~/.local` and `~/.config`;
+- downloads the Proton build `GE-Proton11-19-merismus` and, if you say yes, makes it Steam's default (only Steam's
+  default entry changes, with a backup; Steam has to be closed, and in Gaming Mode it is stopped and started for you);
+- sets the three SD card options in `/etc/norn.conf` as you answered.
+
+Options go after `bash -s --`, for example `... | bash -s -- --yes --no-proton`. To update or remove it:
+
+```
+/var/lib/norn-app/deck-install.sh update
+/var/lib/norn-app/deck-install.sh --uninstall
+```
+
+Uninstalling keeps your own settings. Details, all options and what is kept: [docs/DECK-INSTALL.md](docs/DECK-INSTALL.md).
+
 ## Game mode
 
 The watcher touches `$XDG_RUNTIME_DIR/norn/game-active` every few seconds while a real game is active and removes
