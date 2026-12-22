@@ -9,6 +9,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 
 import norn_cache
@@ -48,6 +49,8 @@ MAX_FPS_LOSS = 0.98
 BUSY = 0.20                     # a thread using more than this part of a CPU is busy
 MAX_THREADS = 1024
 MAX_GAMES = 200                 # records kept
+MAX_SCHEDULERS = 4              # per record, results held for schedulers other than the one in use
+APPLY = 20                      # seconds a kept layout may take to be in force
 NOTES = 20
 
 
@@ -116,6 +119,26 @@ def _candidate(c):
 
 
 THREAD_KEYS = ("threads", "busy", "busy_p90", "used", "busiest_share", "main_share", "shared", "moved", "other", "mhz")
+SCHED_KEYS = ("candidates", "threads", "capped")        # what of a record depends on the CPU scheduler
+
+
+def _learned(r):
+    """Whether what was learned under one scheduler (SCHED_KEYS) is as written."""
+    t, c = r.get("threads"), r.get("candidates")
+    return (_number(r.get("capped", 0))
+            and (t is None or (isinstance(t.get("busiest"), str) and all(_number(t.get(k)) for k in THREAD_KEYS)))
+            and (c is None or (isinstance(c, list) and len(c) <= len(LAYOUTS) and all(map(_candidate, c)))))
+
+
+def switch_scheduler(r, sched):
+    """Put the record's results aside under the scheduler they were measured with and take up those of sched."""
+    held = r.setdefault("schedulers", {})
+    old = {k: r.pop(k) for k in SCHED_KEYS if k in r}
+    r.update(held.pop(sched, {}))
+    held[r["context"]["sched"]] = old
+    r["context"] = dict(r["context"], sched=sched)
+    while len(held) > MAX_SCHEDULERS:
+        del held[next(iter(held))]
 
 
 def valid_record(r):
@@ -123,10 +146,9 @@ def valid_record(r):
     try:
         if r["v"] != 1 or not all(isinstance(r[k], str) for k in ("key", "appid", "name")):
             return False
-        t, c, notes = r.get("threads"), r.get("candidates"), r.get("notes", [])
-        return (isinstance(r["context"], dict) and _number(r.get("capped", 0))
-                and (t is None or (isinstance(t.get("busiest"), str) and all(_number(t.get(k)) for k in THREAD_KEYS)))
-                and (c is None or (isinstance(c, list) and len(c) <= len(LAYOUTS) and all(map(_candidate, c))))
+        notes, held = r.get("notes", []), r.get("schedulers", {})
+        return (isinstance(r["context"], dict) and _learned(r) and len(held) <= MAX_SCHEDULERS
+                and all(map(_learned, held.values()))
                 and isinstance(notes, list) and all(len(n) == 2 and isinstance(n[1], str) for n in notes))
     except (KeyError, TypeError, AttributeError):
         return False
@@ -192,8 +214,18 @@ def user_choice(appid):
     return ""
 
 
-def context(appid, argv, proc="/proc"):
-    """What a decision holds for: the game's build, the Proton and the CPU."""
+def scheduler(sys_root="/sys"):
+    """The sched_ext scheduler in use, by name and version ("lavd_1.1.3"), or "none"."""
+    base = sys_root + "/kernel/sched_ext/"
+    ops = read(base + "root/ops") if read(base + "state") == "enabled" else None
+    if not ops:
+        return "none"
+    m = re.match(r".+?_\d+(\.\d+)+(?=_|$)", ops)
+    return (m.group(0) if m else ops)[:64]
+
+
+def context(appid, argv, proc="/proc", sys_root="/sys"):
+    """What a decision holds for: the game's build, the Proton, the CPU and the CPU scheduler."""
     build = ""
     for lib in gp.steam_libraries():
         try:
@@ -206,18 +238,19 @@ def context(appid, argv, proc="/proc"):
     proton = norn_launch.proton_info(directory)["version"] if directory else None
     cpu = next((l.partition(":")[2].strip() for l in (read(proc + "/cpuinfo") or "").splitlines()
                 if l.startswith("model name")), "")
-    return {"game": build, "proton": proton or "", "cpu": "%s x%d" % (cpu, os.cpu_count() or 0)}
+    return {"game": build, "proton": proton or "", "cpu": "%s x%d" % (cpu, os.cpu_count() or 0),
+            "sched": scheduler(sys_root)}
 
 
 def launch_processes(procs, reaper):
-    """The only processes of a Steam tree whose environment may be read: Proton's start script and, for a game without
-    one, Steam's reaper and launch wrapper. Never a Windows process or Wine's own: that would read the game's memory."""
+    """[(pid, start time, name, is the start script)] of the only processes of a Steam tree whose environment may be read:
+    Proton's start script and, for a game without one, Steam's reaper. Never a Windows process or Wine's own: that would
+    read the game's memory."""
     tree = [procs[p] for p in gp.descendants(procs, reaper) if p in procs]
-    scripts = [p.pid for p in tree if len(p.argv) > 2 and gp.base(p.argv[0]).startswith("python")
+    scripts = [p for p in tree if len(p.argv) > 2 and gp.base(p.argv[0]).startswith("python")
                and gp.base(p.argv[1]) == "proton" and p.argv[2] in norn_launch.VERBS]
-    return scripts or [p.pid for p in tree
-                       if (p.pid == reaper and gp.is_reaper(p))
-                       or (p.argv and gp.base(p.argv[0]) == "steam-launch-wrapper")]
+    return [(p.pid, p.start, p.comm, bool(scripts))
+            for p in scripts or [p for p in tree if p.pid == reaper and gp.is_reaper(p)]]
 
 
 # ---- layouts ---------------------------------------------------------------------------------------
@@ -376,7 +409,8 @@ def judge(pairs, strikes=0, candidates=1):
         return "rejected", "no clear improvement"
     if s["fps"] < MAX_FPS_LOSS:
         return "rejected", "average frame rate %+.0f %%" % ((s["fps"] - 1) * 100)
-    if s["low1"] < 0.98 or s["jitter"] < 0.95 or signed_rank_p([-x for x in differences(pairs)[2]]) < 0.05:
+    more = b > 1.1 * a + 2 and signed_rank_p([-x for x in differences(pairs)[2]]) < 0.05
+    if s["low1"] < 0.98 or s["jitter"] < 0.95 or more or b > 1.5 * a + len(pairs):     # the last: rare large bursts
         return "rejected", "better in one measure, worse in another"
     return "kept", ", ".join(better)
 
@@ -527,6 +561,7 @@ class Game:
         self.unapplied = None       # since when a kept layout has not been in force
         self.looked = set()         # processes whose environment has been looked at
         self.own_topology = False   # one of them has WINE_CPU_TOPOLOGY
+        self.unreadable = False     # the start script's cannot be read: nothing is tried
         self.off = ""               # why nothing is tried for the rest of this session
         self.record = None
         self.group = None
@@ -638,6 +673,8 @@ class Tuner:
         online, cores = g.topology
         if not cores:
             return
+        if g.record is not None and g.record["context"].get("sched") != scheduler(self.sys):
+            self.reschedule(scheduler(self.sys))
         if g.record is None:
             self.open_record(appid, argv, now)
         background = self.background(online)
@@ -672,6 +709,10 @@ class Tuner:
             self.stop_trial("watching only; would try: %s" % (", ".join(WORDS[c["layout"]] for c in pending)
                                                              or "nothing"))
             return
+        if g.unreadable:
+            why = "the environment of Proton's start script cannot be read: nothing is tried"
+            log_once("AppId=%s: %s" % (g.appid, why))
+            return self.stop_trial(why)
         if self.requested is None and g.pair is None and now - self.released > DISCARD and self.limited(pids, online):
             return
         if kept:
@@ -698,7 +739,7 @@ class Tuner:
             g.unapplied = None
         elif g.unapplied is None:
             g.unapplied = now
-        elif now - g.unapplied > DISCARD:
+        elif now - g.unapplied > APPLY:
             g.off = "the layout did not take effect (is the root part running with tuning on auto?)"
             return self.stop_trial(g.off)
         self.say("using %s, as decided" % WORDS[layout])
@@ -706,15 +747,24 @@ class Tuner:
     def environment(self, launch):
         """Why the game's launch environment rules tuning out, or "" (also when there is nothing to read). launch: what
         launch_processes gave. Each is read once and only WINE_CPU_TOPOLOGY is looked for; nothing from it is kept or
-        logged."""
+        logged. A start script that is there but cannot be read sets the game's unreadable."""
         g = self.game
-        for pid in launch:
+        g.unreadable = False
+        for pid, start, comm, script in launch:
             if pid in g.looked:
+                continue
+            # the number may belong to another process by now: its name and start time, right before the open
+            stat = read("%s/%d/stat" % (self.proc, pid)) or ""
+            fields = stat[stat.rfind(")") + 2:].split()
+            if stat[stat.find("(") + 1:stat.rfind(")")] != comm or len(fields) < 20 or fields[19] != str(start):
                 continue
             try:
                 with open("%s/%d/environ" % (self.proc, pid), "rb") as f:
                     found = any(v.startswith(b"WINE_CPU_TOPOLOGY=") and v[18:] for v in f.read(1 << 20).split(b"\0"))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
             except OSError:
+                g.unreadable = g.unreadable or script
                 continue
             g.looked.add(pid)
             g.own_topology = g.own_topology or found
@@ -729,17 +779,35 @@ class Tuner:
     def open_record(self, appid, argv, now):
         g = self.game
         key = fl.game_key(int(appid))
-        ctx = context(appid, argv, self.proc)
+        ctx = context(appid, argv, self.proc, self.sys)
         r = load_record(key, self.dir)
-        if r is None or r.get("context") != ctx:
+        # another scheduler keeps its own results beside these; anything else changing drops them all
+        held = dict(r["context"], sched=ctx["sched"]) if r and "sched" in r["context"] else None
+        if held != ctx:
             old = r
             r = {"v": 1, "key": key, "appid": str(appid), "name": gp.GameNames().name(str(appid)), "context": ctx,
                  "notes": []}
             if old:
                 r["notes"] = [[int(time.time()), "the game, Proton or CPU changed: starting over"]]
+        elif r["context"]["sched"] != ctx["sched"]:
+            switch_scheduler(r, ctx["sched"])
         if r.pop("capped", None):       # a frame limit is a setting that may have changed: look again
             r.pop("candidates", None)
         g.record = r
+
+    def reschedule(self, sched):
+        """The CPU scheduler changed under the game: what was measured so far stays with the old one."""
+        g = self.game
+        self.stop_trial("the CPU scheduler changed")
+        self.save()
+        if g.record is None:            # reset by the user meanwhile
+            return
+        switch_scheduler(g.record, sched)
+        if g.record.pop("capped", None):
+            g.record.pop("candidates", None)
+        g.samples.clear()
+        g.loads.clear()
+        g.windows, g.window_at = [], None
 
     def observe(self, now, pids, online, cores, background):
         g = self.game
@@ -916,14 +984,19 @@ def details(r, cores=None):
                       "result": compare(c["pairs"]) if c["pairs"] else None})
     kept = next((c for c in cands if c["status"] == "kept"), None)
     launch = next_launch(kept["layout"], kept["cpus"], cores) if kept and cores else None
+    others = [{"scheduler": n, "verdict": verdict(v)[0]} for n, v in r.get("schedulers", {}).items()]
     return {"appid": r["appid"], "name": r["name"], "verdict": text, "layout": layout, "context": r["context"],
+            "other_schedulers": others,
             "threads": r.get("threads"), "capped_fps": r.get("capped"), "candidates": cands,
             "next_launch": launch, "notes": r.get("notes", [])}
 
 
 def report(d):
     """details() as plain sentences."""
-    out = ["%s (AppId %s)" % (d["name"], d["appid"]), "Result: %s" % d["verdict"]]
+    words = lambda n: "the kernel's own" if n == "none" else n
+    out = ["%s (AppId %s)" % (d["name"], d["appid"]), "Result: %s" % d["verdict"],
+           "CPU scheduler: %s" % words(d["context"].get("sched", "none"))]
+    out += ["Under the scheduler %s: %s" % (words(o["scheduler"]), o["verdict"]) for o in d["other_schedulers"]]
     t = d["threads"]
     if t:
         out.append("Threads: %d, of which %d usually busy (%d at peaks); %.1f CPUs of work." %

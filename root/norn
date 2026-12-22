@@ -1108,8 +1108,8 @@ def tune_cpus(layout, conf):
 
 def tune_group(pid):
     """The cgroup directory of the game that process belongs to, or None. scopes: the process must be in a Steam game
-    scope. slice: the process must be Steam's reaper, in a group under gaming.slice that is not a companion's. Arguments are
-    part of a process's memory: they are read only of a process named reaper, never of one of the game's."""
+    scope. slice: the process must be Steam's reaper, in a group under gaming.slice that is not a companion's. Reading a
+    process's name and command line (as ps does) is allowed; environ, mem and maps contents of a game are not."""
     proc = "%s/%s" % (PROC, pid)
     try:
         if os.stat(proc).st_uid != tune_owner():
@@ -1184,24 +1184,25 @@ def tune_unset(keep=None):
             if not reset_cpuset(f, rec.get("orig", "")):
                 log_once("could not restore %s; will retry" % f)
                 continue
+            done = S["tune"].setdefault("done", [])
+            if f not in done:
+                done.append(f)          # ours, and restored: see tune_pinned
         del groups[f]
-        done = S["tune"].setdefault("done", [])
-        if f not in done:
-            done.append(f)              # ours, and restored: see tune_pinned
         save_state()
         log("tuning: %s back to the default" % f)
 
 
 def tune_pinned(parent):
-    """Whether a group below has CPUs of its own set by someone else (AllowedCPUs on a system service, say): turning
+    """Whether a group below has CPUs or memory nodes of its own set by someone else (AllowedCPUs on a system service, say): turning
     the controller off at parent would lose that."""
     try:
         names = os.listdir(parent)
     except OSError:
         return False
     for n in names:
-        f = "%s/%s/cpuset.cpus" % (parent, n)
-        if isdir_nolink(parent + "/" + n) and f not in S["tune"].get("done", []) and rd(f):
+        d = "%s/%s" % (parent, n)
+        f = d + "/cpuset.cpus"
+        if isdir_nolink(d) and (rd(d + "/cpuset.mems") or (f not in S["tune"].get("done", []) and rd(f))):
             return True
     return False
 

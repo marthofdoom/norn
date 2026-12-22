@@ -136,6 +136,26 @@ class Scopes(Tune, ScopeBase):
         self.assertTrue(wait_for(lambda: self.set_of(self.g) == ""))
         self.stop(r)
 
+    def test_a_value_someone_else_set_is_never_taken_for_ours(self):
+        self.request("cores %s\n" % PID)
+        pr = self.start(RUN_OWNER=str(os.getuid()))
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == "0-3"))
+        write(self.g + "/cpuset.cpus", "2")
+        os.unlink(self.request("x"))
+        self.assertTrue(wait_for(lambda: not self.state().get("cpus")))
+        self.assertNotIn(self.g + "/cpuset.cpus", self.state().get("done", []))
+        self.stop(pr)
+
+    def test_the_controller_stays_where_a_group_has_memory_nodes_of_its_own(self):
+        write(self.user + "/dbus.service/cpuset.mems", "0")
+        self.request("cores %s\n" % PID)
+        pr = self.start(RUN_OWNER=str(os.getuid()))
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == "0-3"))
+        self.write_conf(SCOPES + "TUNE=off\n")
+        self.assertTrue(wait_for(lambda: not self.state()))
+        self.assertEqual(self.ctl(self.user), "+cpuset")
+        self.stop(pr)
+
     def test_a_vanished_game_and_a_value_someone_else_set(self):
         self.request("cores %s\n" % PID)
         pr = self.start(RUN_OWNER=str(os.getuid()))
