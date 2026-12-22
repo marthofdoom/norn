@@ -10,4 +10,6 @@ sed -i "0,/<release version=\"[^\"]*\"/s//<release version=\"$v\"/" packaging/io
 sed -i "s/^\(      #     tag: v\).*/\1$v/" packaging/flatpak/io.github.marthofdoom.norn.yml
 sed -i "1s/\"norn [0-9][0-9.]*\"/\"norn $v\"/" packaging/debian/*.1
 sed -i "s/norn_[0-9][0-9.]*-1_all\.deb/norn_$v-1_all.deb/g" README.md
+sed -i "s/^NORN_VERSION=\".*\"/NORN_VERSION=\"$v\"/" deck/deck-install.sh
+sed -i "s|releases/download/v[0-9][0-9.]*/deck-install\.sh|releases/download/v$v/deck-install.sh|g" README.md docs/DECK-INSTALL.md
 echo "version $v set; add a CHANGELOG.md entry, a debian/changelog entry text and the release date by hand"
