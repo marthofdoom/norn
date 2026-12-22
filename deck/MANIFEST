@@ -17,6 +17,7 @@ src/norn_storage.py	/var/lib/norn-app/norn_storage.py	0644	root
 src/norn_service.py	/var/lib/norn-app/norn_service.py	0644	root
 src/norn_steamopts.py	/var/lib/norn-app/norn_steamopts.py	0644	root
 src/norn_switches.py	/var/lib/norn-app/norn_switches.py	0644	root
+src/norn_tune.py	/var/lib/norn-app/norn_tune.py	0644	root
 src/norn_verify.py	/var/lib/norn-app/norn_verify.py	0644	root
 src/norn_version.py	/var/lib/norn-app/norn_version.py	0644	root
 deck/norn@.service	/etc/systemd/system/norn@.service	0644	root

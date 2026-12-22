@@ -59,9 +59,10 @@ class EndToEnd(unittest.TestCase):
         with open(self.proton + "/files/lib/wine/x86_64-unix/win32u.so", "wb") as f:
             f.write(b"\0\xffframetime\0")
         os.chmod(self.proton + "/proton", 0o755)
-        # what Steam's reaper looks like to the watcher; it stays as the game's parent
-        put(t + "/reaper", '#!/bin/sh\nshift 3\n"$@"\n')
-        os.chmod(t + "/reaper", 0o755)
+        # Stays as the game's parent, as Steam's reaper does. Deliberately not shaped like one (no "reaper", SteamLaunch or
+        # AppId= argument): a Norn installed on this PC would take it for a game and register it with the real GameMode.
+        put(t + "/parent", '#!/bin/sh\n"$@"\n')
+        os.chmod(t + "/parent", 0o755)
         put(t + "/launch.json", '{"measure_frames": true}')
         for k, v in (("XDG_RUNTIME_DIR", t + "/run"), ("NORN_FRAMES_STATE", t + "/state")):
             self.addCleanup(self.restore, k, os.environ.get(k))
@@ -80,12 +81,11 @@ class EndToEnd(unittest.TestCase):
             os.environ[key] = value
 
     def games(self, child):
-        """The watcher's own choice of processes (norn-watch), here narrowed to this test's reaper."""
+        """What the watcher would hand to the monitor for a game: this test's parent process."""
         found = {}
 
         def look():
-            found.update({(pid, p.start): int(gp.appid(p)) for pid, p in gp.scan().items()
-                          if pid == child.pid and gp.is_reaper(p) and gp.appid(p).isdigit()})
+            found.update({(pid, p.start): APPID for pid, p in gp.scan().items() if pid == child.pid})
             return found
         self.assertTrue(wait_for(look))
         return found
@@ -101,7 +101,7 @@ class EndToEnd(unittest.TestCase):
                     GAME_CTL=ctl, FRAMES=str(frames), STEP=str(step), AGO=str(ago), PHASES=str(phases), **env)
         err = open(ctl + "/stderr", "wb")
         self.addCleanup(err.close)
-        child = subprocess.Popen([self.tmp + "/reaper", "SteamLaunch", "AppId=%d" % APPID, "--", sys.executable, RUN,
+        child = subprocess.Popen([self.tmp + "/parent", sys.executable, RUN,
                                   self.proton + "/proton", "waitforexitandrun", "game.exe"], env=base, stderr=err)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)

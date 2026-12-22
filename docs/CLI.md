@@ -14,6 +14,8 @@ Exit codes: 0 ok, 1 failed, 2 usage error, 3 not set up or a service is unavaila
 | `status [--watch] [--json]` | what runs and what is applied; `--watch` repeats until Ctrl-C (one JSON object per line with `--json`) |
 | `on`, `off` | the master switch for all protection, kept across restarts (default on); `off` puts everything back within a few seconds |
 | `set FEATURE on\|off` | `core_split`, `cache_split`, `pause`, `ram_cache`, `frame_times`, `sd_readahead`, `sd_write_limit`, `sd_preload` |
+| `tune [status\|watch\|auto\|off] [--json]` | live tuning of CPU layouts ([TUNING.md](TUNING.md)): the mode and what was learned |
+| `tune show ID [--json]`, `tune reset ID` | one game's threads, trials and result; forget it |
 | `games [--json]` | installed games and non-Steam shortcuts with their core setting |
 | `storage [--json]` | each Steam game's library (SD card or internal), size and measured storage wait; report only |
 | `game ID [--cores all\|physical\|N] [--json]` | show or set one game's cores; works only with `norn-run` in its launch options |
@@ -39,6 +41,10 @@ On the Steam Deck `core_split`, `cache_split`, `pause` and `ram_cache` are not a
 `core_split`, `cache_split`, `pause`, `ram_cache`, `frame_times`, `sd_readahead`, `sd_write_limit`, `sd_preload`),
 `protected_mib` (number or null), `game_scopes`,
 `companion_scopes`. Exit 3 when `helper` is not `ok`; the object is still printed.
+
+`tune status`: `mode`, `games` (`[{appid, name, verdict, layout}]`). `tune show`: `appid`, `name`, `verdict`, `layout`,
+`context` (`{game, proton, cpu}`), `threads`, `capped_fps`, `candidates` (`[{layout, words, status, reason, cpus, pairs,
+pairs_needed, sessions, result}]`), `next_launch`, `notes`.
 
 `games`: `games` (`[{appid, name, shortcut, cores, running}]`, `cores` is `default`, `all`, `physical` or a number),
 `default_cores`.

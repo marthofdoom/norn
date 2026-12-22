@@ -18,3 +18,5 @@ os.environ["NORN_CACHE_CONFIG"] = _iso + "/cache.json"
 os.environ["NORN_CACHE_DIR"] = _iso + "/cache"
 os.environ["NORN_FRAMES_STATE"] = _iso + "/frames"
 os.environ["NORN_WINE_FPS_DIR"] = _iso + "/wine-fps"
+os.environ["NORN_TUNE_STATE"] = _iso + "/tune"
+os.environ["NORN_TUNE_MODE"] = "off"       # a game in a watcher test is not tuned, whatever this PC has set

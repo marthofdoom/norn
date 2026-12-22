@@ -15,7 +15,9 @@ game is a scope `app.slice/app-steam-app<AppId>-<pid>.scope`, gamescope is in `s
 
 Everything is recorded first and put back when the game ends, on `norn off`, when the service stops, at the next start
 after a crash and by `norn --reset`. No `dmem` file is written (SteamOS's own `dmemcg-booster` handles video memory).
-The core split, cache split, job pausing and the RAM cache are not available. SD card options (all off by default) are
+The core split, cache split, job pausing and the RAM cache are not available. Live tuning ([TUNING.md](TUNING.md); `norn
+tune auto`, by default it only watches) may give a game's scope one thread per physical core for short trials; it enables
+the cpuset controller on the way down for that and turns it off again after the game. SD card options (all off by default) are
 described in [CLI.md](CLI.md#sd-card).
 
 The settings file must stay while the service runs: stop `norn@UID.service` before removing `/etc/norn.conf`. If it

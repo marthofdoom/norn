@@ -218,6 +218,7 @@ class Frames:
         self.streams = {}               # (process, window) -> Stream
         self.fps = {}                   # counter -> Counter
         self.lines = self.bad = self.wrapped = 0
+        self.sink = None                # sink(window, microseconds, seconds) is given every frame (the live tuner)
 
     def gap(self):
         """Lines may be missing here: the next interval of a window or counter is not one."""
@@ -248,6 +249,8 @@ class Frames:
                     return              # repeated (a rewritten log) or damaged
                 if s.joined and t - s.last <= PAUSE_GAP * 1000000:
                     s.stats.add((t - s.last) / 1000000, t / 1000000)
+                    if self.sink:
+                        self.sink(p[1], t, (t - s.last) / 1000000)
             s.last, s.joined = t, True
             self.newest = max(self.newest, t)
         elif "trace:fps:" in line:
@@ -473,6 +476,7 @@ class Monitor:
         self.now = now or wine_now
         self.happened = happened or preloaded
         self.sessions = {}              # reaper (pid, start) -> Session
+        self.sink = None                # sink(reaper, window, microseconds, seconds) for every frame followed
         self.upto = {}                  # appid -> microseconds already used by a stored session
         self.asking = None
 
@@ -484,6 +488,8 @@ class Monitor:
             path = wine_log_path(appid)
             if k not in self.sessions and path:
                 self.sessions[k] = Session(appid, path, self.clock(), self.used(appid, path), self.now)
+                if self.sink:
+                    self.sessions[k].frames.sink = lambda w, t, dt, k=k: self.sink(k, w, t, dt)
         for s in self.sessions.values():
             self.follow(s)
             if s.tail.seen:

@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import norn_cache  # noqa: E402
 import norn_common as gp  # noqa: E402
 import norn_data  # noqa: E402
+import norn_framelog  # noqa: E402
 import norn_health  # noqa: E402
 import norn_launch  # noqa: E402
 import norn_layout  # noqa: E402
@@ -28,6 +29,7 @@ import norn_sd  # noqa: E402
 import norn_steamopts  # noqa: E402
 import norn_storage  # noqa: E402
 import norn_switches  # noqa: E402
+import norn_tune  # noqa: E402
 from norn_version import VERSION  # noqa: E402
 
 OK, FAILED, USAGE, UNAVAILABLE = 0, 1, 2, 3
@@ -231,6 +233,43 @@ def cmd_set(a):
     print("%s is %s." % (name, a.value))
     if name == "frame_times" and on:
         print("Only games with norn-run in their launch options are measured (norn options <id>).")
+    return OK
+
+
+# ---- live tuning ---------------------------------------------------------------------------------
+
+def cmd_tune(a):
+    if (a.appid is None) == (a.action in ("show", "reset")):
+        raise Failure("an AppId goes with tune show and tune reset only", USAGE)
+    if a.json and a.action not in ("status", "show"):
+        raise Failure("--json goes with tune status and tune show only", USAGE)
+    if a.action in norn_tune.MODES:
+        root_switch("tune_" + a.action, True)
+        print("Live tuning is %s." % a.action)
+        return OK
+    if a.action == "reset":
+        if not norn_tune.reset(a.appid):
+            raise Failure("nothing has been learned about AppId %s" % a.appid)
+        print("Forgotten. The game is watched again from its next run.")
+        return OK
+    cores = norn_layout.topology()[1]
+    if a.action == "show":
+        r = norn_tune.load_record(norn_framelog.game_key(int(a.appid)))
+        if not r:
+            raise Failure("nothing has been learned about AppId %s" % a.appid)
+        d = norn_tune.details(r, cores)
+        dump(d) if a.json else print(norn_tune.report(d))
+        return OK
+    games = [{"appid": d["appid"], "name": d["name"], "verdict": d["verdict"], "layout": d["layout"]}
+             for d in (norn_tune.details(r) for r in norn_tune.records())]
+    if a.json:
+        dump({"mode": norn_tune.mode(), "games": games})
+        return OK
+    print("Live tuning: %s" % norn_tune.mode())
+    for g in games:
+        print("%-12s %s: %s" % (g["appid"], g["name"], g["verdict"]))
+    if not games:
+        print("No game has been watched yet.")
     return OK
 
 
@@ -582,6 +621,9 @@ def parser():
     p = add("set", cmd_set, "switch one feature")
     p.add_argument("feature", help=", ".join(ROOT_SWITCHES + USER_SWITCHES))
     p.add_argument("value", choices=["on", "off"])
+    p = add("tune", cmd_tune, "live tuning of a game's CPU layout", True)
+    p.add_argument("action", nargs="?", default="status", choices=["status", "watch", "auto", "off", "show", "reset"])
+    p.add_argument("appid", nargs="?", type=appid_value)
     add("games", cmd_games, "installed games and their core settings", True)
     add("storage", cmd_storage, "where games are (SD card or internal) and how long they waited for storage", True)
     p = add("game", cmd_game, "one game's settings", True)

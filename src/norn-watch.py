@@ -15,6 +15,7 @@ import norn_common as gp
 import norn_framelog
 import norn_sdcache
 import norn_storage
+import norn_tune
 
 INTERVAL = 3
 BACKOFF = 60
@@ -52,6 +53,9 @@ class Watcher:
         self.frames = norn_framelog.Monitor(dry)
         self.sdcache = norn_sdcache.manager(dry, self.adopt_sd)      # the scopes layout only
         self.storage = norn_storage.Monitor(dry)
+        self.tune = norn_tune.Tuner(dry, request=os.path.join(os.path.dirname(self.signal), norn_tune.REQUEST)
+                                    if self.signal else "")
+        self.frames.sink = self.tune.frames
         self.scope_dir = {}     # reaper key -> the game's scope directory, for the storage wait
 
     def adopt(self, pid):
@@ -270,6 +274,17 @@ class Watcher:
         self.active_keys = {(pid, procs[pid].start) for pid in out}
         return out
 
+    def tune_game(self, pid, launchers, ignore):
+        """What the live tuner needs of an active game (see norn_tune.Tuner.tick)."""
+        p, pids = self.procs[pid], gp.game_pids(self.procs, pid, launchers, ignore)
+        if self.scopes:         # the request names a process inside the game's own scope
+            own = next((x for x in [pid] + pids if norn_sdcache.scope_of(x)), None)
+            cg, pid = (norn_sdcache.scope_of(own), own) if own else (None, pid)
+        else:
+            cg = gp.cgroup_path(pid)
+            cg = cg if gp.in_gaming_slice(cg) else None
+        return gp.appid(p), pids, gp.CG + cg if cg else None, pid, p.argv
+
     def tick(self):
         self.procs = procs = gp.scan()
         self.scopes = gp.conf_layout() == "scopes"
@@ -315,6 +330,10 @@ class Watcher:
                                if self.scopes and self.scope_dir.get(key(pid))})
         except Exception as e:
             log("storage wait error: %r" % (e,))
+        try:
+            self.tune.tick({key(pid): self.tune_game(pid, launchers, ignore) for pid in games})
+        except Exception as e:
+            log("tune error: %r" % (e,))
         live = {key(p) for p in procs}
         for d in (self.game_known, self.comp_known, self.retry):
             for k in [k for k in d if k not in live]:
@@ -379,6 +398,7 @@ class Watcher:
         self.cache.shutdown()
         self.sdcache.shutdown()
         self.storage.shutdown()
+        self.tune.shutdown()            # first away with the layout request
         self.frames.shutdown()
 
 

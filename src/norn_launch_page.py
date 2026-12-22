@@ -7,9 +7,12 @@ from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget)
 
+import norn_framelog
 import norn_launch
 import norn_layout as nl
 import norn_steamopts as so
+import norn_switches
+import norn_tune
 
 NOTE = ("Norn changes a launch line only when you click Apply, only while Steam is closed, and keeps a backup. "
         "Your own options stay in the line. Restore puts the previous line back.")
@@ -28,6 +31,7 @@ MEASURE_NOTE = ("Off unless you tick it. For games started through norn-run with
                 "a broken pipe if Norn's filter process is killed. Each game's last result is in the Cache tab. Not "
                 "tested with a real game.")
 NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
+TUNE_TEXTS = ("Off", "Watch: observe only", "Auto: try layouts and keep a clearly better one")  # norn_tune.MODES
 COLUMNS = ("Game", "Proton", "Current launch options", "State")
 
 
@@ -103,6 +107,15 @@ class LaunchPage(QWidget):
         self.measure_box.clicked.connect(self.save_measure)
         lay.addWidget(self.measure_box)
         lay.addWidget(QLabel(MEASURE_NOTE, wordWrap=True))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Live tuning (all games):"))
+        self.tune_box = QComboBox()
+        self.tune_box.addItems(TUNE_TEXTS)
+        self.tune_box.setCurrentIndex(norn_tune.MODES.index(norn_tune.mode()))
+        self.tune_box.activated.connect(self.save_tune)
+        row.addWidget(self.tune_box)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.banner = QLabel(wordWrap=True)
         lay.addWidget(self.banner)
         self.view = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True, uniformRowHeights=True)
@@ -198,6 +211,7 @@ class LaunchPage(QWidget):
         keep = keep and (keep["file"], keep["appid"])
         self.loaded = True
         self.measure_box.setChecked(self.measuring())
+        self.tune_box.setCurrentIndex(norn_tune.MODES.index(norn_tune.mode()))
         if message is not None:
             self.message.setText(message)
         self.banner.setText(STEAM_OPEN if self.open else "" if games else "No Steam launch settings were found.")
@@ -256,7 +270,21 @@ class LaunchPage(QWidget):
             lines.append(NO_EFFECT)
         if sets_own_winedebug(g["current"]) and self.measuring():
             lines.append(NOT_MEASURED)
+        learned = str(g["appid"]).isdigit() and norn_tune.load_record(norn_framelog.game_key(int(g["appid"])))
+        if learned:
+            lines.append("Live tuning: %s" % norn_tune.verdict(learned)[0])
         self.detail.setText("\n\n".join(lines))
+
+    def save_tune(self, index):
+        name = norn_tune.MODES[index]
+
+        def work():
+            try:
+                norn_switches.Client().set("tune_" + name, True)
+            except norn_switches.ControlError as e:
+                return "Live tuning was not changed: %s" % e.text
+            return "Live tuning is %s. It takes effect within a few seconds." % name
+        self.start(work)
 
     def measuring(self):
         try:
