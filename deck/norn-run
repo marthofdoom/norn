@@ -1,0 +1,6 @@
+#!/bin/sh
+# norn-managed-file
+norn_p=/usr/bin/python3 norn_l="/var/lib/norn-app/norn_launch.py" norn_s=0
+while read -r norn_k norn_v; do [ "$norn_k" = SigIgn: ] && norn_s=$norn_v; done </proc/$$/status
+"$norn_p" -I -B "$norn_l" --check >/dev/null 2>&1 && exec "$norn_p" -I -B "$norn_l" --sigign "$norn_s" "$@"
+exec "$@"

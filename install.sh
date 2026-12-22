@@ -126,7 +126,7 @@ install_conf() {
 # activation files in /usr/local/share/dbus-1/system-services, policy in /etc/dbus-1/system.d,
 # polkit actions in /usr/local/share/polkit-1/actions (see man dbus-daemon and man polkit).
 CTL_NAME=io.github.marthofdoom.norn.Control
-CTL_SWITCH_RE='^(CORE_SPLIT|CACHE_SPLIT|PAUSE)=(on|off)$'
+CTL_SWITCH_RE='^(CORE_SPLIT|CACHE_SPLIT|PAUSE|PROTECT)=(on|off)$'
 
 # reload_units: daemon-reload, once per run. True if it worked.
 UNITS_RELOADED=
@@ -195,7 +195,7 @@ root_install() {
     finish "$APP_NAME: root part installed for user id $SUDO_UID. Now run ./install.sh --user as that user."
 }
 
-# remove_switches: delete the UID.switches files norn-control wrote (strictly KEY=on|off lines of our three keys), then
+# remove_switches: delete the UID.switches files norn-control wrote (strictly KEY=on|off lines of our keys), then
 # the directory if it is empty. Anything else in there is left alone.
 remove_switches() {
     local d=$RP/var/lib/$APP_ID f

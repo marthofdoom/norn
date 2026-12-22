@@ -1,0 +1,3 @@
+#!/bin/sh
+# norn-managed-file
+exec /usr/bin/python3 -I -B /var/lib/norn-app/norn_cli.py "$@"

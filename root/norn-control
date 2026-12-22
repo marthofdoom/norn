@@ -6,12 +6,13 @@ Bus name, interface and name of the object path (/ instead of .): io.github.mart
 Exactly two methods, nothing else:
   GetStatus() -> s            JSON for the CALLER's uid: the helper's /run/norn/UID.status plus the stored switches.
                               No authorisation needed; the answer holds nothing secret.
-  SetFeature(s feature, b on) feature is core_split, cache_split or pause; anything else is a D-Bus error. Needs
+  SetFeature(s feature, b on) feature is core_split, cache_split, pause or protect (the master switch for all
+                              protection, on unless stored off); anything else is a D-Bus error. Needs
                               polkit io.github.marthofdoom.norn.set-feature (asked asynchronously, so a password
                               prompt never blocks GetStatus). Any error or timeout from polkit is a denial.
 The caller's uid is the one the bus daemon reports for its unique name, never an argument. Uid 0 and uids without an
 enabled norn@UID.service are refused. The only thing stored is /var/lib/norn/UID.switches (KEY=on|off lines for
-CORE_SPLIT, CACHE_SPLIT, PAUSE); /etc/norn.conf is never written. Which jobs, cores and cache size are used stays
+CORE_SPLIT, CACHE_SPLIT, PAUSE, PROTECT); /etc/norn.conf is never written. Which jobs, cores and cache size are used stays
 in /etc/norn.conf.
 
 Test hooks: SWITCH_DIR (default /var/lib/norn), STATE_DIR (default /run/norn), OWNER (uid that must own the files,
@@ -35,7 +36,8 @@ NAME = "io.github.marthofdoom.norn.Control"
 PATH = "/io/github/marthofdoom/norn/Control"
 ACTION = "io.github.marthofdoom.norn.set-feature"
 FEATURES = {"core_split": "CORE_SPLIT", "cache_split": "CACHE_SPLIT", "pause": "PAUSE"}
-KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE")
+SWITCHES = dict(FEATURES, protect="PROTECT")      # what SetFeature takes; "protect" is not a row of the features
+KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT")
 SWITCH_DIR = E.get("SWITCH_DIR", "/var/lib/norn")
 STATE_DIR = E.get("STATE_DIR", "/run/norn")
 OWNER = int(E.get("OWNER", "0"))
@@ -213,6 +215,9 @@ def l3_numbers(d):
     return out
 
 
+SCOPE_KEYS = ("games", "companions", "protected_mib")
+
+
 def build_status(uid):
     sw, sw_err = read_switches(uid)
     st, age, err = read_status(uid)
@@ -233,7 +238,15 @@ def build_status(uid):
         f["stored"] = stored
         f["pending"] = helper == "ok" and stored != f["switch"]
         feats[name] = f
-    return {"uid": uid, "helper": helper, "conf": str(st.get("conf", ""))[:200] if st else "",
+    stored = {True: "on", False: "off"}.get(sw.get("PROTECT"))
+    p = st.get("protect") if helper == "ok" and isinstance(st.get("protect"), dict) else {}
+    protect = {"on": sw.get("PROTECT", True), "stored": stored,
+               "pending": bool(p) and stored != p.get("switch")}
+    scopes = st.get("scopes") if helper == "ok" and isinstance(st.get("scopes"), dict) else {}
+    layout = st.get("layout") if st else None
+    return {"layout": layout if layout in ("slice", "scopes") else "", "protect": protect,
+            "scopes": {k: scopes[k] for k in SCOPE_KEYS if type(scopes.get(k)) is int and 0 <= scopes[k] < 1 << 40},
+            "uid": uid, "helper": helper, "conf": str(st.get("conf", ""))[:200] if st else "",
             "game_active": bool(st.get("game_active")) if st else False, "switches_error": sw_err, "features": feats,
             "l3": l3_numbers(st.get("l3")) if helper == "ok" else {}}
 
@@ -326,18 +339,18 @@ class Control(dbus.service.Object):
     def SetFeature(self, feature, on, sender=None, ok=None, err=None):
         self.last = time.monotonic()
         try:
-            if not isinstance(feature, dbus.String) or not isinstance(on, dbus.Boolean) or str(feature) not in FEATURES:
-                raise BadArgument("feature must be core_split, cache_split or pause, and on a boolean")
+            if not isinstance(feature, dbus.String) or not isinstance(on, dbus.Boolean) or str(feature) not in SWITCHES:
+                raise BadArgument("feature must be core_split, cache_split, pause or protect, and on a boolean")
             uid = self.caller_uid(sender)
             if self.pending.get(uid) or sum(self.pending.values()) >= MAX_PENDING:
                 raise Busy("an authorisation is already waiting")
             if time.monotonic() - self.stored_at.get(uid, -MIN_GAP) < MIN_GAP \
-                    and read_switches(uid)[0].get(FEATURES[str(feature)]) is not bool(on):
+                    and read_switches(uid)[0].get(SWITCHES[str(feature)]) is not bool(on):
                 raise TryAgain("a change was just stored; try again in a second")
         except dbus.DBusException as e:
             err(e)
             return
-        key, want = FEATURES[str(feature)], bool(on)
+        key, want = SWITCHES[str(feature)], bool(on)
         self.pending[uid] = self.pending.get(uid, 0) + 1
 
         def done(allowed):

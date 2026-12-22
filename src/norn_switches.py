@@ -27,6 +27,8 @@ def classify(name, message):
     if name in ("org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner") \
             or name.startswith("org.freedesktop.DBus.Error.Spawn") or name.endswith("ActivationFailed") or name.endswith(".NoSuchUnit"):
         return ControlError("missing", NOT_INSTALLED)
+    if name in ("org.freedesktop.DBus.Error.NoServer", "org.freedesktop.DBus.Error.FileNotFound"):
+        return ControlError("missing", "the system bus cannot be reached")
     if name.endswith(".Error.Refused"):
         return ControlError("refused", "Norn's root service is not enabled for your user")
     if name.endswith(".Error.NotAuthorized"):

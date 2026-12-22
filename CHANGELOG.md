@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Steam Deck core, not yet tested on a Deck: `LAYOUT=scopes` protects each game's own systemd scope while it runs; a
+  `norn` command for a terminal (docs/CLI.md); a master switch (`norn on`, `norn off`); files for the Deck installer in
+  `deck/` (docs/DECK.md).
+
 ## 0.2.0 - 2026-12-21
 
 Nothing in this release has been tested with a real game.

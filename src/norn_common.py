@@ -150,6 +150,51 @@ def in_gaming_slice(cg):
     return bool(cg) and "/gaming.slice/" in cg + "/"
 
 
+# ---- the scopes layout (Steam Deck): no gaming.slice, each game a scope of its own in app.slice ----------------------
+
+NOT_ON_DECK = "not available on the Steam Deck yet"
+GAME_SCOPE_RE = re.compile(r"/user@\d+\.service/app\.slice/app-steam-app\d+-\d+\.scope/")
+# where the watcher leaves a process in the scopes layout: a game, a companion already moved, Steam itself, the compositor
+KEEP_RE = re.compile(r"/app\.slice/(app-steam-app\d+-\d+\.scope|norn-companion-[a-z0-9-]+-\d+\.scope|"
+                     r"steam-launcher\.service)/|/session\.slice/")
+
+
+def conf_path():
+    return os.environ.get("NORN_CONF") or "/etc/%s.conf" % APP_ID
+
+
+def conf_layout(path=None, owner=None):
+    """The LAYOUT setting the root helper acts on, read by its rules (a regular file owned by root that others cannot
+    write): "scopes", or "slice" (also without such a file), or None for a value it does not know."""
+    try:
+        path = path or conf_path()
+        st = os.lstat(path)
+        want = int(os.environ.get("NORN_CONF_OWNER", "0")) if owner is None else owner
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != want or st.st_mode & 0o022:
+            return "slice"
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except (OSError, ValueError):
+        return "slice"
+    out = "slice"
+    for line in lines:
+        k, sep, v = line.strip().partition("=")
+        if sep and k.strip() == "LAYOUT":
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1].strip()
+            out = v if v in ("slice", "scopes") else None
+    return out
+
+
+def in_game_scope(cg):
+    return bool(cg) and bool(GAME_SCOPE_RE.search(cg + "/"))
+
+
+def stays_in_place(cg):
+    return bool(cg) and bool(KEEP_RE.search(cg + "/"))
+
+
 def is_reaper(p):
     return ("SteamLaunch" in p.argv and any(a.endswith("/reaper") for a in p.argv[:2])
             and any(a.startswith("AppId=") for a in p.argv))

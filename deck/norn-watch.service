@@ -1,0 +1,11 @@
+# norn-managed-file
+[Unit]
+Description=Keep games and companion apps registered with GameMode and tell Norn when a game runs
+
+[Service]
+ExecStart=/var/lib/norn-app/norn-watch.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

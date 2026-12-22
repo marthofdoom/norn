@@ -102,6 +102,9 @@ class Health:
         self.usercg = usercg if usercg is not None else gp.USERCG
         self.signal = gp.signal_path()
         self.conf_owner = 0     # the helper refuses a file not owned by this uid
+        self.conf_file = root + CONF_PATH if root else gp.conf_path()
+        if not root:
+            self.conf_owner = int(os.environ.get("NORN_CONF_OWNER", "0"))
         self.gm_query = norn_verify.gamemode_query
         self.names = gp.GameNames()
 
@@ -178,6 +181,14 @@ class Health:
     def services(self):
         item = "Norn services and memory protection"
         root, usr = self.service_active(False, gp.ROOT_UNIT), self.service_active(True, gp.WATCH_UNIT)
+        if gp.conf_layout(self.conf_file, self.conf_owner) == "scopes":      # nothing is protected between games
+            words = {True: "running", False: "not running", None: "unknown"}
+            found = "%s: %s; %s: %s; memory protection applies while a game runs." % (
+                gp.ROOT_UNIT, words[root], gp.WATCH_UNIT, words[usr])
+            if root and usr:
+                return row("services", item, OK, found)
+            return row("services", item, ATTENTION if (root is False or usr is False) else NA, found,
+                       "Run: norn update")
         low = gp.num(self.usercg + "/memory.low")
         prot = "unknown" if low is None else ("in force" if low > 0 else "not in force")
         found = "%s: %s; %s: %s; memory protection %s." % (
@@ -316,7 +327,7 @@ class Health:
 
     def conf(self):
         item = "Game mode settings (%s)" % CONF_PATH
-        path = self.p(CONF_PATH)
+        path = self.conf_file
         try:
             st = os.lstat(path)
             with open(path, encoding="utf-8", errors="replace") as f:

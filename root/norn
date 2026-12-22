@@ -9,11 +9,16 @@ background groups on a few CPUs, hold them to a small part of the L3 cache (resc
 units. All of it is undone when the game ends, on TERM, at start (after a crash) and by --reset.
 Without /etc/norn.conf every game mode feature is off. With BACKGROUND_CACHE_WAYS=auto the background share of the L3
 adapts between 1/16 and 1/4 of the ways from the occupancy counters of resctrl; a number keeps it fixed.
+LAYOUT=scopes in /etc/norn.conf (the Steam Deck: no gaming.slice, each game a scope of its own directly in the user's
+app.slice) is a different mode, see the scopes section below: only while a game is active, memory and CPU protection for
+the game and companion scopes, passed down through their parents. Core split, cache split and pause are not available
+there, and no dmem file is ever written. Without that line (LAYOUT=slice) everything above applies.
 
 Usage: norn UID           run until stopped (the systemd template passes the UID)
        norn --reset UID   put back everything this helper writes, then exit (ExecStopPost)
 Switches: /var/lib/norn/UID.switches (written only by norn-control, root-owned) overrides the on/off of CORE_SPLIT and
-CACHE_SPLIT and whether the PAUSE list is used. /etc/norn.conf and that file are re-read at every pass when their
+CACHE_SPLIT and whether the PAUSE list is used; PROTECT=off turns every protection and feature off and puts back what was
+written. /etc/norn.conf and that file are re-read at every pass when their
 mtime, inode or size changes; a feature turned off is put back by the same restore step as at game end. Every pass
 the helper also writes /run/norn/UID.status (what is configured, supported and applied, and why not).
 Test hooks: SWITCH_DIR (default /var/lib/norn), STATUS_REFRESH (seconds between mtime updates of the status file, default 30),
@@ -77,6 +82,19 @@ def reserve(total):
     return min(RESERVE, total // 4)
 
 
+SCOPE_RESERVE = 3 << 30    # scopes layout: the most left unprotected on a machine whose GPU shares the RAM
+LAYOUTS = ("slice", "scopes")
+NOT_ON_DECK = "not available on the Steam Deck yet"
+# the only scopes the scopes layout touches: Steam's games and our own companion scopes (norn-watch names them)
+GAME_SCOPE_RE = re.compile(r"app-steam-app[0-9]+-[0-9]+\.scope")
+COMPANION_SCOPE_RE = re.compile(r"norn-companion-[a-z0-9-]+-[0-9]+\.scope")
+
+
+def scope_reserve(total):
+    """What the protection leaves out in the scopes layout: 3 GiB, at most a quarter of RAM."""
+    return min(SCOPE_RESERVE, total // 4)
+
+
 SIGNAL_MAX_AGE, SIGNAL_MAX_FUTURE = 15, 5
 MIN_OUTSIDE = 4            # a core split must leave at least this many CPUs for games
 GROUPS = ("norn-game", "norn-background")
@@ -106,6 +124,9 @@ l3_failed = False           # an L3 attempt failed during this game; not retried
 R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "status_at": 0.0, "plan": None,
      "l3_retry": False,     # a teardown after a settings change failed: retried every pass before the split is rebuilt
      "cpuset_off": False,   # the last core split pass found groups without cpuset.cpus (the controller could not be enabled)
+     "layout": "slice",     # the layout whose writes are in force; None = unknown or invalid, nothing is applied
+     "scopes_seen": False,  # the scopes layout ran: a settings file that cannot be read must not switch to the slice writes
+     "scopes": None,        # what the scopes layout protects right now, for the status file
      "ad": None}            # the adaptive L3 split of this game, see adapt_setup
 
 
@@ -167,7 +188,7 @@ def isdir_nolink(path):
 # ---- state: written before every change, removed when everything is restored ------------------
 
 def load_state():
-    st = {"guests": {}, "cpuset": {}, "frozen": [], "l3": {}}
+    st = {"guests": {}, "cpuset": {}, "frozen": [], "l3": {}, "scopes": {}, "cpu_ctl": []}
     try:
         with open(STATE) as f:
             raw = f.read()
@@ -210,7 +231,7 @@ def save_state():
 
 # ---- /etc/norn.conf: strict whitelist, never sourced --------------------------------------------
 
-DEFAULT_CONF = {"core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [],
+DEFAULT_CONF = {"layout": "slice", "core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [],
                 "off": ""}      # off: why every feature is off whatever the switches say ("" = the file is usable)
 CPULIST_RE = re.compile(r"^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$")
 PAUSE_RE = re.compile(r"^(system|user):[A-Za-z0-9@_.\\-]+\.service$")
@@ -263,6 +284,12 @@ def load_conf():
             val = val[1:-1].strip()
         if not sep:
             log_once("%s: ignoring line without '=': %.40r" % (CONF, line))
+        elif key == "LAYOUT":
+            if val in LAYOUTS:
+                conf["layout"] = val
+            else:
+                log_once("%s: LAYOUT must be slice or scopes, got %.20r; nothing is applied" % (CONF, val))
+                conf["layout"] = None
         elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS"):
             name = {"CORE_SPLIT": "core_split", "CACHE_SPLIT": "cache_split", "SPLIT_GUESTS": "split_guests"}[key]
             if val in ("on", "off"):
@@ -298,12 +325,12 @@ def load_conf():
 
 # ---- switches: /var/lib/norn/UID.switches, written by norn-control only ------------------------------
 
-SWITCH_KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE")
+SWITCH_KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT")
 
 
 def load_switches():
     """{KEY: bool} for the keys set in the switches file. No file means {}. A file that is not a regular file owned
-    by root in a directory only root can write, or is not strictly KEY=on|off lines of the three keys (each at
+    by root in a directory only root can write, or is not strictly KEY=on|off lines of the known keys (each at
     most once), is ignored as a whole (logged once)."""
     path = "%s/%s.switches" % (SWITCH_DIR, GAMER_UID)
     try:
@@ -1011,7 +1038,9 @@ def restore_game():
 
 def restore_all():
     restore_game()
-    step(parents_reset)
+    step(scopes_restore)
+    if R["layout"] == "slice":      # the blanket reset writes dmem files: never in the scopes layout
+        step(parents_reset)
     step(guests_restore)
 
 
@@ -1024,6 +1053,111 @@ def remember(f):
             del S["guests"][f]
             return False
     return True
+
+
+# ---- scopes layout: games are scopes of their own directly in the user's app.slice (Steam Deck) ----------------------
+
+def isfile_nolink(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def scope_dirs():
+    """(game scopes, companion scopes) directly in the user's app.slice: strict names, real directories, and no
+    symlink anywhere on the way there."""
+    app = CG_USERCG + "/app.slice"
+    if not all(isdir_nolink(d) for d in PARENTS + [app]):
+        return [], []
+    try:
+        names = sorted(os.listdir(app))
+    except OSError:
+        return [], []
+    return tuple([app + "/" + n for n in names if rx.fullmatch(n) and isdir_nolink(app + "/" + n)]
+                 for rx in (GAME_SCOPE_RE, COMPANION_SCOPE_RE))
+
+
+def hold(f, want):
+    """Write want to a cgroup file after recording what it held. A memory.low that already holds more stays as it
+    was. A file that is not there (a scope that just ended, a controller not enabled) is skipped."""
+    if not isfile_nolink(f):
+        return
+    if f not in S["scopes"]:
+        orig = rd(f)
+        if orig is None:
+            return
+        S["scopes"][f] = orig                  # recorded before the first change
+        if not save_state():
+            del S["scopes"][f]
+            return
+    orig = S["scopes"][f]
+    if f.endswith("/memory.low") and want != "max" and (orig == "max" or (orig.isdigit() and int(orig) > want)):
+        want = orig
+    put(f, want)
+
+
+def enable_cpu():
+    """A scope has cpu.weight only when its parents enable the cpu controller for their children. Enable it in the
+    user's manager group and app.slice where it is not, and record that, so it is turned off again at the end."""
+    for p in (CG_USERCG, CG_USERCG + "/app.slice"):
+        f = p + "/cgroup.subtree_control"
+        cur = rd(f)
+        if cur is None or "cpu" in cur.split():
+            continue
+        if p not in S["cpu_ctl"]:
+            S["cpu_ctl"].append(p)
+            if not save_state():
+                S["cpu_ctl"].remove(p)
+                continue
+        put(f, "+cpu")
+
+
+def scopes_restore():
+    """Put every recorded value back. A record goes when its write worked or its file is gone."""
+    R["scopes"] = None
+    if not S["scopes"] and not S["cpu_ctl"]:
+        return
+    for f, v in list(S["scopes"].items()):
+        if f.startswith(CG + "/") and isfile_nolink(f) and not put(f, v):
+            log_once("could not restore %s; will retry" % f)
+            continue
+        del S["scopes"][f]
+    for p in reversed(S["cpu_ctl"]):          # deepest first; refused while a child group uses it, then it stays on
+        if p.startswith(CG + "/"):
+            put(p + "/cgroup.subtree_control", "-cpu")
+    S["cpu_ctl"] = []
+    save_state()
+
+
+def scopes_tick(total):
+    """While a game is active: memory.low and cpu.weight on the game and companion scopes, and memory.low on every
+    parent sized to what they and the compositor really use. Nothing more than that is set on app.slice: the kernel
+    (memory_recursiveprot) would spread a surplus over its other children."""
+    games, companions = scope_dirs() if game_active() else ([], [])
+    if not games:
+        scopes_restore()
+        return
+    gone = [f for f in S["scopes"] if not os.path.lexists(f)]       # scopes that have ended
+    for f in gone:
+        del S["scopes"][f]
+    if gone:
+        save_state()
+    enable_cpu()
+    app, session = CG_USERCG + "/app.slice", CG_USERCG + "/session.slice"
+    cap = max(total - scope_reserve(total), 0)
+    used = sum(num(d + "/memory.current") for d in games + companions)
+    compositor = num(session + "/memory.current") if isdir_nolink(session) else 0
+    for p in PARENTS:
+        hold(p + "/memory.low", min(used + compositor, cap))
+    hold(app + "/memory.low", min(used, cap))
+    if isdir_nolink(session):
+        hold(session + "/memory.low", min(compositor, cap))
+    for d in games + companions:
+        hold(d + "/memory.low", "max")          # the parents' value is the limit
+        hold(d + "/cpu.weight", 1000)
+    R["scopes"] = {"games": len(games), "companions": len(companions),
+                   "protected_mib": (min(used + compositor, cap) >> 28) * 256}
 
 
 # ---- status for norn-control: /run/norn/UID.status ---------------------------------------------------
@@ -1049,9 +1183,10 @@ def build_status(conf, active):
     without changing anything), applied (in force now) and a short reason when it is unsupported or not applied."""
     raw, sw = R["conf"], R["sw"]
     seen = lambda key: {True: "on", False: "off"}.get(sw.get(key))
-    cpus, core_why, _msg = background_plan(conf)
-    cache_ok, cache_why = cache_probe()
-    if conf["ways"] is None:
+    slices = R["layout"] == "slice"
+    cpus, core_why, _msg = background_plan(conf) if slices else (None, NOT_ON_DECK, "")
+    cache_ok, cache_why = cache_probe() if slices else (False, NOT_ON_DECK)
+    if slices and conf["ways"] is None:
         cache_ok, cache_why = False, "BACKGROUND_CACHE_WAYS in %s is not valid" % CONF
     core = {"configured": conf["core_split"], "supported": cpus is not None, "applied": bool(S["cpuset"]),
             "reason": "" if cpus is not None else core_why, "switch": seen("CORE_SPLIT")}
@@ -1071,17 +1206,26 @@ def build_status(conf, active):
             cache["reason"] = "failed during this game (see the log)"
         else:
             cache["reason"] = "no game running" if not active else "not applied"
-    npause = len(raw["pause"])
+    npause = len(raw["pause"]) if slices else 0
     pause = {"configured": bool(conf["pause"]), "supported": npause > 0, "applied": bool(S["frozen"]),
-             "reason": "" if npause else "no jobs listed in %s" % CONF, "switch": seen("PAUSE")}
+             "reason": "" if npause else "no jobs listed in %s" % CONF if slices else NOT_ON_DECK, "switch": seen("PAUSE")}
     if pause["configured"] and not pause["applied"]:
         pause["reason"] = "no game running" if not active else "none of the listed jobs is running"
     feats = {"core_split": core, "cache_split": cache, "pause": pause}
     if raw["off"]:
         for f in feats.values():
             f.update(configured=False, supported=False, applied=False, reason=raw["off"])
+    protect = sw.get("PROTECT", True)
+    for f in feats.values():
+        if R["layout"] is None:
+            f.update(supported=False, applied=False, reason=raw["off"] or "LAYOUT in %s is not valid" % CONF)
+        elif not protect and f["supported"]:
+            f.update(applied=False, reason="all protection is off")
     out = {"version": 1, "uid": int(GAMER_UID), "pid": os.getpid(), "game_active": active,
-           "conf": raw["off"] or "ok", "features": feats}
+           "conf": raw["off"] or "ok", "features": feats, "layout": R["layout"] or "",
+           "protect": {"on": protect, "switch": seen("PROTECT")}}
+    if R["scopes"] is not None:
+        out["scopes"] = R["scopes"]
     if cache["applied"] and R["ad"] is not None:
         out["l3"] = l3_status(R["ad"])
     return out
@@ -1163,8 +1307,30 @@ def reconcile(conf, cpus):
 
 # ---- main ------------------------------------------------------------------------------------------
 
+def layout_of(conf):
+    """"slice", "scopes" or None (apply nothing). Only a settings file that was read says which; once the scopes layout
+    has run, a file that is missing or refused does not mean "slice", whose writes include dmem files."""
+    if conf["off"] and R["scopes_seen"]:
+        return None
+    return conf["layout"]
+
+
 def tick(total):
     conf = reload_conf()
+    layout = layout_of(conf)
+    if layout != R["layout"]:
+        restore_all()                # what the previous layout wrote
+        R["layout"] = layout
+    R["scopes_seen"] = R["scopes_seen"] or layout == "scopes"
+    if not R["sw"].get("PROTECT", True) or layout is None:
+        restore_all()
+        R["l3sig"], R["l3_retry"] = None, False
+        write_status(conf, game_active())
+        return
+    if layout == "scopes":
+        scopes_tick(total)
+        write_status(conf, game_active())
+        return
     guests = 0
     for g in GUESTS:
         if not os.path.isdir(g):
@@ -1240,14 +1406,17 @@ def main(argv):
         signal.signal(sig, lambda *_: stop_flag.append(1))
     signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     S = load_state()
-    restore_all()                # stale state after a crash is put back before anything else
     conf = reload_conf()
-    bg = background_cpus(conf, quiet=True)
+    R["scopes_seen"] = bool(S["scopes"] or S["cpu_ctl"])
+    R["layout"] = layout_of(conf)
+    R["scopes_seen"] = R["scopes_seen"] or R["layout"] == "scopes"
+    restore_all()                # stale state after a crash is put back before anything else
+    bg = background_cpus(conf, quiet=True) if R["layout"] == "slice" else None
     if bg:
         step(lambda: clear_orphans(conf, bg))
     if reset:
         remove_status()
-        for d in pause_dirs(R["conf"]):           # backstop: thaw every configured unit, recorded or not
+        for d in pause_dirs(R["conf"]) if R["layout"] == "slice" else []:           # backstop: thaw every configured unit, recorded or not
             if rd(d + "/cgroup.freeze") == "1":
                 put(d + "/cgroup.freeze", 0)
         return 0

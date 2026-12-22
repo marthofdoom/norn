@@ -45,6 +45,7 @@ class Watcher:
         self.eligible = {}      # reaper key -> True if an active game process of its tree is in gaming.slice
         self.signal = signal_file if signal_file is not None else gp.signal_path()
         self.signalled = False
+        self.scopes = False     # the scopes layout (Steam Deck), read at every tick
         self.cache = norn_cache.CacheManager(dry, self.adopt)
         self.frames = norn_framelog.Monitor(dry)
 
@@ -170,13 +171,14 @@ class Watcher:
     def move(self, name, pids):
         import dbus
         unit = "norn-companion-%s-%d.scope" % (gp.slug(name), pids[0])
+        target = "app.slice" if self.scopes else "gaming.slice"
         if self.dry:
-            log("would move %s %s to gaming.slice as %s and set oom_score_adj 100" % (name, pids, unit))
+            log("would move %s %s to %s as %s and set oom_score_adj 100" % (name, pids, target, unit))
             return
         keys = [(p, self.procs[p].start) for p in pids]
         try:
             props = dbus.Array([("PIDs", dbus.Array([dbus.UInt32(p) for p in pids], signature="u")),
-                                ("Slice", "gaming.slice")], signature="(sv)")
+                                ("Slice", target)], signature="(sv)")
             self.dbus().call_blocking("org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                                       "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
                                       (unit, "fail", props, dbus.Array([], signature="(sa(sv))")), timeout=10)
@@ -191,7 +193,7 @@ class Watcher:
                     f.write("100")
             except OSError:
                 pass
-        log("moved %s (%d pids: %s) to gaming.slice" % (name, len(pids), pids[:6]))
+        log("moved %s (%d pids: %s) to %s" % (name, len(pids), pids[:6], unit if self.scopes else target))
 
     def touch_signal(self):
         """Tell the root helper a game is active: refresh the file's modification time every tick."""
@@ -237,10 +239,14 @@ class Watcher:
             if pids:
                 self.idle[k] = 0
                 out.append(pid)
-                self.eligible[k] = gp.in_gaming_slice(gp.cgroup_path(pid))      # the reaper's own group
+                if self.scopes:         # Steam puts each game in a scope of its own
+                    self.eligible[k] = any(gp.in_game_scope(gp.cgroup_path(x)) for x in [pid] + pids)
+                else:
+                    self.eligible[k] = gp.in_gaming_slice(gp.cgroup_path(pid))      # the reaper's own group
                 if not self.eligible[k] and ("outside", k) not in self.warned:
                     self.warned.add(("outside", k))
-                    log("game pid %d is outside gaming.slice; it gets no game mode (registered with GameMode only)" % pid)
+                    log("game pid %d is outside %s; it gets no game mode (registered with GameMode only)"
+                        % (pid, "a Steam game scope" if self.scopes else "gaming.slice"))
             else:
                 self.idle[k] = self.idle.get(k, LEAVE_TICKS) + 1
                 if k in self.active_keys and self.idle[k] < LEAVE_TICKS:
@@ -253,6 +259,7 @@ class Watcher:
 
     def tick(self):
         self.procs = procs = gp.scan()
+        self.scopes = gp.conf_layout() == "scopes"
         key = lambda pid: (pid, procs[pid].start)
         comps = []
         for c in gp.load()[0]:
@@ -270,7 +277,13 @@ class Watcher:
         else:
             self.clear_signal()
         try:
-            self.cache.update(procs, games)         # only decides and signals; the work is in child processes
+            if self.scopes:                          # its processes live in gaming.slice, which is not there
+                self.cache.stop_all()
+                if "cache" not in self.warned:
+                    self.warned.add("cache")
+                    log("RAM cache off (learning and preload): %s" % gp.NOT_ON_DECK)
+            else:
+                self.cache.update(procs, games)      # only decides and signals; the work is in child processes
         except Exception as e:
             log("cache manager error: %r" % (e,))
         try:
@@ -326,7 +339,9 @@ class Watcher:
                 if self.blocked(key(pid)):
                     continue
                 cg = gp.cgroup_path(pid)
-                if cg is not None and not gp.in_gaming_slice(cg):
+                if cg is None:
+                    continue
+                if not (gp.stays_in_place(cg) if self.scopes else gp.in_gaming_slice(cg)):
                     batch.append(pid)
             if batch:
                 self.move(name, batch)

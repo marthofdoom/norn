@@ -1,0 +1,14 @@
+# norn-managed-file
+[Unit]
+Description=Norn memory and CPU priority for games (user id %i)
+
+[Service]
+ExecStart=/var/lib/norn-app/norn %i
+ExecStopPost=/var/lib/norn-app/norn --reset %i
+Restart=on-failure
+RestartSec=5
+Nice=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
