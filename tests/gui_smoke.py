@@ -154,7 +154,7 @@ def main():
     w.show()
     assert w.timer.isActive()
 
-    dlg = gui.PickerDialog(w, scan=fake_procs)
+    dlg = gui.PickerDialog(w, [gp.suggest(p) for p in fake_procs().values()])
     dlg.show()
     pump(100)
     dlg.grab().save(os.path.join(shots, "picker.png"))

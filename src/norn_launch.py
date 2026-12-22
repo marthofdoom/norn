@@ -65,7 +65,8 @@ def appid_of(argv, env):
     for k in (b"SteamAppId", b"SteamGameId"):
         v = env.get(k, b"")
         if v.isdigit() and v != b"0":
-            return v.decode()
+            n = int(v)                          # a non-Steam shortcut's SteamGameId carries the AppId in its upper half
+            return str(n >> 32 if n >= 1 << 32 else n)
     return None
 
 
@@ -131,8 +132,6 @@ def frames_path(env, appid):
     run = env.get(b"XDG_RUNTIME_DIR")
     if not run or not appid or not appid.isdigit():
         return None
-    if int(appid) >= 1 << 32:                   # a non-Steam shortcut's SteamGameId carries the AppId in its upper half
-        appid = str(int(appid) >> 32)
     return os.path.join(os.fsdecode(run), "norn", "wine-fps", appid + ".log")
 
 

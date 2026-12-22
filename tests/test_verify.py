@@ -59,6 +59,9 @@ class Verify(unittest.TestCase):
         put(self.proc + "/103/environ", "PROTON_NO_NTSYNC=1\0")
         self.assertIn("PROTON_NO_NTSYNC", self.report()["sync"][1])
         put(self.proc + "/103/environ", "A=1\0")
+        put(self.proc + "/102/environ", "PROTON_NO_NTSYNC=1\0")             # whichever Wine process has it
+        self.assertIn("PROTON_NO_NTSYNC", self.report()["sync"][1])
+        put(self.proc + "/102/environ", "A=1\0")
         put(self.proton + "/files/bin/wineserver", b"\x7fELF")
         self.assertIn("no NTsync support", self.report()["sync"][1])
 

@@ -21,9 +21,12 @@ NEEDS_INSTALL = ("The Launch page needs the installed version of Norn (the Debia
                  "This sandboxed window cannot see Steam's settings, and it asks for no permission to.")
 NOT_MEASURED = "not measured: this game has its own WINEDEBUG setting"
 MEASURE_NOTE = ("Off unless you tick it. For games started through norn-run with a recognised Proton, Norn asks Wine "
-                "(WINEDEBUG) to write its own debug output about frames. Nothing is loaded into the game. You get the "
-                "average frame rate only, unless the Proton build has the frametime channel (stock Proton does not). "
-                "Each game's last result is in the Cache tab. Not tested with a real game.")
+                "(WINEDEBUG) to write its own debug output about frames. Nothing is loaded into the game. Lows and "
+                "stutters require GE-Proton with Norn's frame-time patch, which no release has yet; other Proton "
+                "versions give the average frame rate only, where they report it. Once the PC has been up for more than "
+                "10.67 days (sleep not counted), measuring needs a reboot or a Proton with that fix. A game can end with "
+                "a broken pipe if Norn's filter process is killed. Each game's last result is in the Cache tab. Not "
+                "tested with a real game.")
 NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
 COLUMNS = ("Game", "Proton", "Current launch options", "State")
 

@@ -37,6 +37,8 @@
       <description>
         <p>Launch page for Steam launch options with norn-run (core layout per game), optional frame rates from Wine's
         debug output, more health checks. Not tested with a real game.</p>
+        <p>Detailed frame times (lows, stutters) require GE-Proton in a release with Norn's frame-time patch; no release
+        has it yet. Other Proton versions give average frame rates only, where they report them.</p>
       </description>
     </release>
     <release version="0.1.0" date="2026-12-21">

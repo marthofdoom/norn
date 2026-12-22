@@ -71,7 +71,8 @@ Proton build:
 - `+microsecs,+pid,+fps` are appended to your `WINEDEBUG` (`-all,+microsecs,+pid,+fps` when unset: Proton's default
   plus these), and `+frametime` when the build's `win32u.so` has that channel (searched once per build and
   remembered in `~/.cache/norn/wine-channels.json`; a search that runs out of time adds no `+frametime` that once
-  and is not remembered). No public build examined has it.
+  and is not remembered). No public build examined has it; lows and stutters need GE-Proton in a release with Norn's
+  frame-time patch (https://github.com/GloriousEggroll/proton-ge-custom/pull/1164, not merged).
 - If your own `WINEDEBUG` turns anything on (any entry other than a switch-off such as `-all` or `fixme-all`, `+fps`
   included), nothing is measured for that launch, so your log never changes. The Launch page says so when the
   setting is in the game's launch options.

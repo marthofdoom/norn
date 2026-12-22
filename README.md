@@ -41,8 +41,9 @@ In Norse myth the Norns decide what each being is given. This one decides which 
 - Non-Steam shortcuts show their real name, read from Steam's `shortcuts.vdf`.
 - The watcher can learn which files a game loads and read them into memory before the next start (on by default, nothing
   learned leaves your computer). See "RAM cache per game".
-- The window (PyQt6) has a "Games" tab (the game mode switches, what is in `gaming.slice`, the state of both services,
-  the companion list) and a "Health" tab: a read-only check of Resizable BAR, VRR, services, GameMode, `/dev/ntsync`,
+- The window (PyQt6) has four tabs: "Games" (the game mode switches, what is in `gaming.slice`, the state of both
+  services, the companion list), "Cache" (what was learned per game, and frame results), "Launch" (see "Launch
+  options") and "Health": a read-only check of Resizable BAR, VRR, services, GameMode, `/dev/ntsync`,
   `vm.max_map_count`, swap, L3 allocation support and the game mode settings, plus CPU boost, idle states,
   governor and disk schedulers as information only. An Attention row can be ticked "Intentional" (saved in
   `~/.config/norn/health.json`) and then shows as "OK (intentional)". Norn never changes these settings.
@@ -69,6 +70,16 @@ step is skipped. The installer checks for missing packages and names them; it do
 
 There are three ways: the Debian package (recommended on Debian, Ubuntu and derivatives), the Flatpak (the window and tray
 only) and `install.sh` from the source. Nothing has been tested with a real game, whichever you choose.
+
+### Proton for frame times
+
+Norn does not need a particular Proton, except for frame times. Detailed frame times (1% and 0.1% lows, stutters)
+require GE-Proton, in a release that contains Norn's frame-time patch
+([pull request](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164), not merged). No release has it yet. Other Proton versions give average frame
+rates only, where they report them.
+
+Wine's precise log times are wrong once the PC has been up for more than 10.67 days (time asleep not counted), so
+measuring then needs a reboot or a Proton with the fix (the same pull request, not merged yet).
 
 ### Debian package
 
@@ -98,7 +109,9 @@ exactly: services disabled, marked files removed, the game mode lines in `/etc/n
 runs the root undo; purging also removes `/etc/norn.conf` and the `/var/lib/norn/*.switches` files that match the strict
 format. Run `norn-setup --user --undo` before removing the package (a package cannot clean your home directory; if you
 do not, `~/.local/bin/norn-run` stays and simply starts your games unchanged). Your
-companion list and other settings in `~/.config/norn` are always kept.
+companion list and other settings in `~/.config/norn` are always kept, and so are the frame results in
+`~/.local/state/norn/frames` and, in `~/.local/share/norn`, the original launch lines and the backups of
+`localconfig.vdf`.
 
 `norn-setup --game-mode` edits `/etc/norn.conf`, which is a conffile: a later upgrade of the package that changes the shipped file makes `apt` ask whether to keep your version (keep it, and look at the new shipped file in `/usr/share/norn/norn.conf` for new keys); an upgrade that does not change it asks nothing.
 
@@ -129,8 +142,8 @@ bundle names the `stable` branch and where to fetch the runtime; KDE runtime
 6.11 and `com.riverbankcomputing.PyQt.BaseApp` 6.11) is **only the window and the tray icon**. It asks for no filesystem or host access of its own
 (the KDE runtime adds a read-only view of `kdeglobals` and talks to `org.kde.KGlobalSettings`, `org.kde.kconfig.notify` and
 `com.canonical.AppMenu.Registrar`) and cannot watch games: that needs the background part from the .deb or `install.sh`. Without it the window says so. With it,
-the window reads what the three tabs show from the watcher's session-bus service `io.github.marthofdoom.norn.Watch` (read-only
-methods, plus two narrow writes: the companion list, and the cache settings or forgetting a game; only the same user may call
+the window reads what the Games, Cache and Health tabs show, the frame results and the per-game status included, from the
+watcher's session-bus service `io.github.marthofdoom.norn.Watch` (read-only methods, plus two narrow writes: the companion list, and the cache settings or forgetting a game; only the same user may call
 them), and the switches still go to `io.github.marthofdoom.norn.Control` on the system bus. Permissions: Wayland and X11
 fallback, IPC, and talking to the tray watcher and the notification service (the Watch name needs no entry: an app may talk to
 every name under its own id). "Choose executable" uses only the file name from the portal, and "Start in the tray at login"
@@ -138,7 +151,7 @@ uses the Background portal. Not available in the Flatpak: marking Health rows "I
 says it needs the installed version (the sandbox cannot see Steam's settings).
 
 Security note for the Flatpak: any program that is allowed to talk to the watcher's `io.github.marthofdoom.norn.Watch` service on
-your session bus can read the game list and the process list and can change the companion list and the cache settings. The
+your session bus can read the game list, the process list, the frame results and the per-game status, and can change the companion list and the cache settings. The
 watcher only checks that the caller is the same user; it cannot tell the window from another program of that user. A sandboxed
 app reaches the service only when it is granted the name, but any program that has full session-bus access (every normal,
 unsandboxed program of yours, and Flatpak apps with `--socket=session-bus`) can reach it too.
@@ -267,17 +280,18 @@ For games run through Proton, Norn can note per session the average frame rate, 
 listed in the window's Cache tab. It uses only what Wine itself writes when asked through `WINEDEBUG`: nothing of
 Norn's is loaded into or attached to the game. It is off until you tick "Measure frame rates" on the Launch page, works
 only for games whose launch options use `norn-run` and whose Proton build is recognised, and the results are recorded by
-the watcher. A game with its own `WINEDEBUG` is not measured. Not tested with a real game.
+the watcher. A game whose own `WINEDEBUG` turns something on is not measured. Not tested with a real game.
 
-- Every frame needs a Proton with the `frametime` debug channel, which stock Proton does not have yet.
-- Other Protons give Wine's `fps` lines: the average only.
+- Every frame needs the `frametime` debug channel: GE-Proton in a release with Norn's patch, which none is yet (see
+  "Proton for frame times").
+- Other Protons give Wine's `fps` lines where they report them: the average only.
 - Otherwise, and for native Linux games: not measured.
 - 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times. Stutter: a
   frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are pauses.
-- With several windows: of those with enough frames and at least a tenth of the longest one's time, the one that
-  started last counts, so that a launcher does not.
+- With several windows: among those with enough frames and at least a tenth of the longest one's time, the one that
+  drew the most frames since the last of them appeared counts, so that a launcher or a small later window does not.
 - "preload" means files were preloaded during the session; "preload enabled" only that the setting was on.
-- After 10.7 days without a reboot Wine's time stamps overflow. Norn decodes them when that can be done for certain.
+- After 10.67 days up (sleep not counted) Wine's precise log times are wrong: reboot, or use a Proton with the fix.
 - Developers: `tools/frame-times.py LOG [--mangohud FILE.csv]` judges a log. `tools/frame-capture.sh` and
   `tools/frame-analyze.py` are an experiment in guessing frames from kernel events; Norn does not use them.
 
@@ -346,7 +360,8 @@ sudo ./install.sh uninstall
 Only files the installer wrote are removed (including a marked `/etc/norn.conf`, the switches service files and the
 `/var/lib/norn/<uid>.switches` files that match the strict format; D-Bus is reloaded, not restarted). Your companion list (`~/.config/norn/companions.json`)
 is kept, and so is everything else in `~/.config/norn` (the health marks, the launcher list, the window and cache settings). What the cache learned
-(`~/.local/state/norn/cache`) is kept too; delete that folder by hand to remove it. The reclaim and swap settings return to normal at the next boot.
+(`~/.local/state/norn/cache`) and the frame results (`~/.local/state/norn/frames`) are kept too, as are the original
+launch lines and the backups of `localconfig.vdf` in `~/.local/share/norn`; delete those folders by hand to remove them. The reclaim and swap settings return to normal at the next boot.
 
 If any Steam launch options still name `norn-run`, the user uninstall leaves a pass-through script in its place so
 those games still start; `norn-setup --user --undo` does the same. Use **Restore all** on the Launch page first to remove
@@ -386,7 +401,7 @@ it completely.
 modules in parallel (under a minute; `tests/bench_scan.py` times one scan of many small files and is run by hand). The cache tests use generated files and fake `/proc`, pressure, `cachestat()` and resctrl trees, plus one real `cachestat()`/read-ahead check on a temp file that is skipped where the kernel or filesystem cannot do it. The switches service is tested on a private `dbus-daemon` started by the test
 (with stand-ins for polkit and systemd, never the real system bus) and is skipped without `python3-dbus`,
 `python3-gi` and `dbus-daemon`. The Watch service and the window in Flatpak mode are tested on a private session bus with a fake watcher and a fake Background portal; `norn-setup` is tested against a fake root. `tests/gui_smoke.py` checks
-the window headless (`QT_QPA_PLATFORM=offscreen`) and needs PyQt6.
+the window headless (`QT_QPA_PLATFORM=offscreen`); it needs PyQt6, and `run_all.sh` runs it when that is there.
 
 ## Credits
 

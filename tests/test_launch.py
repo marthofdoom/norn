@@ -93,6 +93,15 @@ class Layout(Base):
         self.assertEqual(nl.choose_layout("1", online, cores), "all")
 
 
+class AppId(unittest.TestCase):
+    def test_a_shortcut_id_is_shifted_to_the_32_bit_one(self):
+        long = str((3000000000 << 32) | 0x02000000).encode()
+        self.assertEqual(nlr.appid_of([], {b"SteamAppId": b"0", b"SteamGameId": long}), "3000000000")
+        self.assertEqual(nlr.appid_of([], {b"SteamGameId": b"42"}), "42")
+        self.assertEqual(nlr.appid_of(["AppId=7"], {b"SteamGameId": long}), "7")
+        self.assertIsNone(nlr.appid_of([], {b"SteamAppId": b"0"}))
+
+
 class Plan(Base):
     def setUp(self):
         super().setUp()

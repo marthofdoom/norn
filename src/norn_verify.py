@@ -93,7 +93,10 @@ def game_report(procs, reaper, query=None, proc="/proc", root=""):
     elif not any(procs[p].comm.startswith("wineserver") for p in tree):
         out["sync"] = (UNKNOWN, "the game is still starting, or its wineserver is not visible")
     else:
-        out["sync"] = (OFF, why_no_ntsync(found, environ_of(wine[0], proc), proton, root))
+        # any of the Wine processes may be the one that has the variable
+        env = next((e for e in (environ_of(p, proc) for p in wine)
+                    if norn_launch.nonzero(e.get(b"PROTON_NO_NTSYNC", b""))), {})
+        out["sync"] = (OFF, why_no_ntsync(found, env, proton, root))
 
     out["gamemode"] = (UNKNOWN, "GameMode did not answer")
     if query:

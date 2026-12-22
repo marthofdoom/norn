@@ -12,8 +12,11 @@ Nothing in this release has been tested with a real game.
   after Norn is removed.
 - Health page: BORE, NTsync loaded at boot, and what is in effect for running games.
 - Frame times (experimental, off by default): one switch on the Launch page; the watcher stores each game's average frame
-  rate from Wine's debug output (1% lows and stutters only with a Proton that has the frametime channel), shown in the
-  Cache tab. Nothing is loaded into the game.
+  rate from Wine's debug output, shown in the Cache tab. Nothing is loaded into the game.
+- Detailed frame times (lows, stutters) require GE-Proton in a release with Norn's frame-time patch
+  (https://github.com/GloriousEggroll/proton-ge-custom/pull/1164, not merged; no release has it yet). Other Proton
+  versions give average frame rates only, where they report them. Once the PC has been up for more than 10.67 days (sleep
+  not counted), measuring needs a reboot or a Proton with the fix in that pull request.
 
 ## 0.1.0 - 2026-12-21
 

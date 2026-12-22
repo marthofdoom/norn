@@ -376,6 +376,25 @@ class FrameLines(unittest.TestCase):
         _f, r = judged(old + fps_lines(60, 60.0, start=800.0))
         self.assertEqual(r["avg_fps"], 60.0)
 
+    def test_the_window_with_the_most_frames_since_the_last_one_appeared(self):
+        other = {"pid": "0030", "hwnd": "00000000000A0000"}
+        order = lambda lines: sorted(lines, key=lambda x: float(x.split(":")[0]))
+        cases = (       # (game: fps, start, seconds), (the other window: fps, start, seconds)
+            ("a later slower window", (90, 1000, 1800), (30, 1500, 1300)),
+            ("a tool window", (100, 1000, 1800), (60, 2000, 240)),
+            ("a launcher first", (60, 1600, 300), (30, 1000, 600)),
+            ("a launcher left open, slower", (100, 1060, 600), (30, 1000, 660)),
+        )
+        for name, (fps, start, secs), (ofps, ostart, osecs) in cases:
+            with self.subTest(name, source="frametime"):
+                _f, r = judged(order(presents([1000 / fps] * (fps * secs), start=start) +
+                                     presents([1000 / ofps] * (ofps * osecs), start=ostart, **other)))
+                self.assertEqual((r["source"], round(r["avg_fps"]), r["frames"]), ("frametime", fps, fps * secs))
+            with self.subTest(name, source="fps"):
+                _f, r = judged(order(fps_lines(int(secs / 1.5), fps, start=start) +
+                                     fps_lines(int(ofps and osecs / 1.5), ofps, start=ostart, pid="0030")))
+                self.assertEqual((r["source"], r["avg_fps"]), ("fps", fps))
+
     def test_times_from_the_future_are_refused(self):
         lines = presents([10.0] * 4000)
         lines.insert(10, "1" + lines[10])                                   # a digit glued in front
@@ -405,7 +424,7 @@ class FrameLines(unittest.TestCase):
         lines = [rewrite(x) for x in presents([10.0] * 4000, start=15 * 86400)]
         _f, r = judged(lines, now=40 * 86400 * 1000000)                     # which wrap? cannot be known
         self.assertEqual(r["source"], None)
-        self.assertIn("10.7 days", r["reason"])
+        self.assertIn("10.67 days", r["reason"])
 
     def test_fps_counters_are_capped(self):
         f, _r = judged([x for i in range(100) for x in fps_lines(2, 1.0, pid="%04x" % (0x100 + i))])

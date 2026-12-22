@@ -11,8 +11,9 @@ the directory). It keeps that file bounded and may replace or truncate it at any
 
 1% low (0.1% low): the number of frames in the slowest 1% (0.1%) divided by the sum of their frame times. Stutter: a
 frame longer than twice the median of the 120 before it and at least 8 ms longer. Intervals over 1 s are pauses
-(loading), not frames. A game has one result per session: of the windows with enough frames and at least a tenth of
-the longest one's time, the one that started last, so a launcher's window neither wins nor mixes in."""
+(loading), not frames. A game has one result per session. A window qualifies with enough frames and at least a tenth
+of the longest one's time; from the moment the last of those appeared, the one that drew the most frames is the game,
+and its whole session is reported. So neither a launcher nor a small later window wins or mixes in."""
 # norn-managed-file
 import bisect
 import collections
@@ -42,6 +43,8 @@ WRAP_TICKS, TICKS = 1 << 64, 10 ** 7
 WRAP_AGE = 86400 * 10 ** 6      # a wrapped line is decoded only if it then is at most this old
 KEEP = 20                       # sessions kept per game
 STALE_AFTER = 60                # a log last written this long before its session is an earlier run's
+AVERAGE_ONLY = ("average only, from Wine's frame counter. Lows and stutters need GE-Proton with Norn's frame-time patch, "
+                "which no release has yet")
 READ_LIMIT = 16 << 20           # bytes read from a log in one pass
 FEATURES_EVERY = 30             # seconds between looks at which features are applied
 # the header starts the line: seconds and microseconds, or the two halves of a wrapped (negative) value
@@ -175,7 +178,11 @@ class Stream:
     def __init__(self, first):
         self.first = self.last = first  # microseconds
         self.joined = True              # the interval from the last frame to the next one is a frame
-        self.stats = Stats()
+        self.stats = Stats(counts=True)
+
+    def since(self, start):
+        """Frames drawn from the given moment (microseconds) on, to the second."""
+        return sum(n for sec, n in self.stats.counts.items() if sec >= start // 1000000)
 
 
 class Counter:
@@ -186,13 +193,19 @@ class Counter:
         self.joined = False
         self.lines = self.windows = 0
         self.frames = self.seconds = 0.0
+        self.counts = {}                        # whole second -> frames of the windows ending in it
+
+    def since(self, start):
+        return sum(n for sec, n in self.counts.items() if sec >= int(start))
 
 
-def latest(items, enough, length):
-    """Of the items with enough data and a fair share of the longest one's time, the one that started last."""
+def game_of(items, enough, length):
+    """The game's window: of those with enough data and a fair share of the longest one's time, the one that drew the
+    most frames from the moment the last of them appeared."""
     longest = max((length(x) for x in items), default=0)
-    return max((x for x in items if enough(x) and length(x) >= MIN_SHARE * longest), key=lambda x: x.first,
-               default=None)
+    good = [x for x in items if enough(x) and length(x) >= MIN_SHARE * longest]
+    start = max((x.first for x in good), default=0)
+    return max(good, key=lambda x: x.since(start), default=None)
 
 
 class Frames:
@@ -258,6 +271,7 @@ class Frames:
                 c.windows += 1
                 c.frames += fps * (t - c.last)
                 c.seconds += t - c.last
+                c.counts[int(t)] = c.counts.get(int(t), 0) + fps * (t - c.last)
             c.last, c.joined = t, True
             c.lines += 1
             self.newest = max(self.newest, usec)
@@ -266,20 +280,21 @@ class Frames:
         """{"source": "frametime" | "fps" | None, "measured", "reason", and the numbers that source gives}."""
         r = lambda v: None if v is None else round(v, 2)
         damaged = self.bad > MAX_BAD * self.lines
-        s = latest(list(self.streams.values()),
+        s = game_of(list(self.streams.values()),
                    lambda s: s.stats.frames >= MIN_FRAMES and s.stats.total >= MIN_SECONDS, lambda s: s.stats.total)
         if s and not damaged:
             main = s.stats
             return {"source": "frametime", "measured": True, "reason": "from every present call",
                     "frames": main.frames, "duration_s": round(main.total, 1), "avg_fps": r(main.frames / main.total),
                     "low1_fps": r(main.low(0.01)), "low01_fps": r(main.low(0.001)), "stutters": main.stutters}
-        c = latest(list(self.fps.values()), lambda c: c.windows >= MIN_WINDOWS and c.seconds >= MIN_SECONDS,
+        c = game_of(list(self.fps.values()), lambda c: c.windows >= MIN_WINDOWS and c.seconds >= MIN_SECONDS,
                    lambda c: c.seconds)
         if c:
-            return {"source": "fps", "measured": True, "reason": "average only, from Wine's frame counter",
+            return {"source": "fps", "measured": True, "reason": AVERAGE_ONLY,
                     "duration_s": round(c.seconds, 1), "avg_fps": r(c.frames / c.seconds)}
         if self.wrapped > MAX_BAD * self.lines:
-            why = "up for over 10.7 days: Wine's time stamps have wrapped and could not be decoded"
+            why = ("this PC has been up for over 10.67 days (sleep not counted), where Wine's time stamps are wrong: "
+                   "reboot, or use a Proton with the fix")
         else:
             why = "the frame lines were damaged" if damaged else "too few frame lines"
         return {"source": None, "measured": False, "reason": why}
