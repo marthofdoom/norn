@@ -33,6 +33,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.1" date="2026-12-21">
+      <description>
+        <p>Steam Deck version; no change to the desktop window.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-21">
       <description>
         <p>Launch page for Steam launch options with norn-run (core layout per game), optional frame rates from Wine's

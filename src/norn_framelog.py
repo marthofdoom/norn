@@ -43,8 +43,8 @@ WRAP_TICKS, TICKS = 1 << 64, 10 ** 7
 WRAP_AGE = 86400 * 10 ** 6      # a wrapped line is decoded only if it then is at most this old
 KEEP = 20                       # sessions kept per game
 STALE_AFTER = 60                # a log last written this long before its session is an earlier run's
-AVERAGE_ONLY = ("average only, from Wine's frame counter. Lows and stutters need GE-Proton with Norn's frame-time patch, "
-                "which no release has yet")
+AVERAGE_ONLY = ("average only, from Wine's frame counter. Lows and stutters need a GE-Proton build with Norn's frame-time "
+                "patch (see the README)")
 READ_LIMIT = 16 << 20           # bytes read from a log in one pass
 FEATURES_EVERY = 30             # seconds between looks at which features are applied
 # the header starts the line: seconds and microseconds, or the two halves of a wrapped (negative) value
