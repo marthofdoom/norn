@@ -35,6 +35,8 @@ def sync_seen(pids, proc="/proc"):
 
 
 def environ_of(pid, proc="/proc"):
+    """Only for Proton's start script: /proc/PID/environ is read from the process's memory, and nothing is ever read from a
+    game's."""
     try:
         with open("%s/%d/environ" % (proc, pid), "rb") as f:
             return dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
@@ -93,8 +95,10 @@ def game_report(procs, reaper, query=None, proc="/proc", root=""):
     elif not any(procs[p].comm.startswith("wineserver") for p in tree):
         out["sync"] = (UNKNOWN, "the game is still starting, or its wineserver is not visible")
     else:
-        # any of the Wine processes may be the one that has the variable
-        env = next((e for e in (environ_of(p, proc) for p in wine)
+        # the start script has the variables its game got; the Windows processes and wineserver are not looked into
+        scripts = [p for p in tree if p not in wine and os.path.basename((procs[p].argv or [""])[0]).startswith("python") and
+                   norn_launch.find_proton(procs[p].argv)]
+        env = next((e for e in (environ_of(p, proc) for p in scripts)
                     if norn_launch.nonzero(e.get(b"PROTON_NO_NTSYNC", b""))), {})
         out["sync"] = (OFF, why_no_ntsync(found, env, proton, root))
 

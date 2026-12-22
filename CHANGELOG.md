@@ -11,6 +11,7 @@ For the Steam Deck only; the desktop packages stay at 0.2.0. First test version,
   `deck/` (docs/DECK.md).
 - SD card options, off by default, not yet tested on a card: more read-ahead, a cap on unwritten data, preloading games on
   the card into spare memory; `norn storage` reports where games are and how long they waited for storage.
+- The health check no longer reads the environment of the game's own processes, only that of Proton's start script.
 
 ## 0.2.0 - 2026-12-21
 
