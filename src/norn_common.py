@@ -186,10 +186,17 @@ def root_settings(path, owner=None):
     return out
 
 
+def forced_layout():
+    """The layout a unit states itself (the Deck's: Environment=NORN_LAYOUT=scopes), or ""."""
+    return os.environ.get("NORN_LAYOUT", "")
+
+
 def conf_layout(path=None, owner=None):
     """The LAYOUT setting the root helper acts on: "scopes", or "slice" (also without a settings file), or None for a
-    value it does not know."""
+    value it does not know. With a forced layout it is that one, or None (apply nothing) unless the file says the same."""
     v = root_settings(path or conf_path(), owner).get("LAYOUT", "slice")
+    if forced_layout():
+        return v if v == forced_layout() and v in ("slice", "scopes") else None
     return v if v in ("slice", "scopes") else None
 
 

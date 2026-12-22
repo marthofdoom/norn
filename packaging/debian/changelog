@@ -1,3 +1,9 @@
+norn (0.2.1-1) unstable; urgency=medium
+
+  * Steam Deck version (not part of this package) and its shared code.
+
+ -- marthofdoom <42224588+marthofdoom@users.noreply.github.com>  Tue, 22 Dec 2026 01:00:00 +0000
+
 norn (0.2.0-1) unstable; urgency=medium
 
   * Launch page and norn-options for Steam launch options, norn-run with a

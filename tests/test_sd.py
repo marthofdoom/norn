@@ -19,6 +19,8 @@ import norn_storage
 import test_cache
 from test_cli import CliBase, put
 from test_helper import Base, UID, read, wait_for, write
+
+MIB = 1 << 20
 from test_scopes import ScopeBase
 
 GB = 1 << 30
@@ -180,6 +182,36 @@ class Helper(CardBase):
         self.once()
         self.assertEqual((self.ra(), self.bdi("max_bytes")), ("4096", str(16 << 20)))
 
+    def rows(self):
+        return json.loads(read(self.tmp.name + "/state/%s.status" % UID))["features"]
+
+    def test_a_refused_write_limit_is_not_reported_as_applied_and_is_logged_once(self):
+        os.chmod(self.sys + "/class/bdi/179:0/max_bytes", 0o444)             # as EINVAL above the dirty threshold
+        os.chmod(self.sys + "/block/mmcblk0/queue/read_ahead_kb", 0o444)
+        pr = self.start()
+        self.assertTrue(wait_for(lambda: os.path.exists(self.tmp.name + "/state/%s.status" % UID)))
+        time.sleep(0.5)
+        for name in ("sd_readahead", "sd_write_limit"):
+            f = self.rows()[name]
+            self.assertEqual((f["applied"], f["supported"], f["reason"]), (False, True, "the kernel refused it"), name)
+        out = self.stop(pr)
+        self.assertEqual(out.count("refused the write limit"), 1, out)
+        self.assertEqual(out.count("refused the read-ahead"), 1, out)
+        self.assertNotIn("at most 64 MiB", out)
+
+    def test_applied_follows_what_the_card_holds(self):
+        self.once()
+        self.assertTrue(self.rows()["sd_write_limit"]["applied"] and self.rows()["sd_readahead"]["applied"])
+
+    def test_the_write_limit_is_logged_once_however_often_it_is_rewritten(self):
+        pr = self.start()
+        self.assertTrue(wait_for(self.applied))
+        for _ in range(3):
+            write(self.sys + "/class/bdi/179:0/max_bytes", "4000000000\n")
+            self.assertTrue(wait_for(self.applied))
+        out = self.stop(pr)
+        self.assertEqual(out.count("at most 64 MiB"), 1, out)
+
     def test_status_without_a_card(self):
         self.pull()
         self.once()
@@ -325,6 +357,148 @@ class Preload(ScopeBase):
                 os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
 
 
+class Scans(unittest.TestCase):
+    """The card session's scans look at the pressure, and it takes no scan three minutes in."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        os.makedirs(t + "/g")
+        write(t + "/g/a", "x")
+        self.psi(0)
+        sysobj = norn_sdcache.Sys()
+        sysobj.pressure_dir = t + "/psi"
+        self.events, self.lines = [], []
+        io = type("Io", (), {"poll": lambda _s, timeout: self.events.pop(0)() if self.events else []})()
+        self.sess = norn_sdcache.Session("steam-1", "x", [t + "/g"], io, sysobj=sysobj, cdir=t + "/c",
+                                         log_fn=self.lines.append)
+        self.old = norn_cache.PAUSE_GIVE_UP_S
+
+    def tearDown(self):
+        norn_cache.PAUSE_GIVE_UP_S = self.old
+        self.tmp.cleanup()
+
+    def psi(self, memory):
+        write(self.tmp.name + "/psi/memory", "some avg10=%d.00 total=0\nfull avg10=0.00 total=0\n" % memory)
+
+    def test_pressure_that_lasts_gives_the_first_scan_up_but_not_the_session(self):
+        self.psi(50)
+        norn_cache.PAUSE_GIVE_UP_S = 0
+        self.sess.begin()
+        self.assertTrue(any("scan given up (memory pressure 50%)" in l for l in self.lines), self.lines)
+        self.assertEqual((self.sess.unknown, self.sess.cold, self.sess.s0), (True, False, {}))
+
+    def test_the_scan_waits_for_the_pressure_to_pass(self):
+        self.psi(50)
+        self.events = [lambda: [], lambda: self.psi(0) or []]
+        self.sess.begin()
+        self.assertTrue(any("scan paused" in l for l in self.lines), self.lines)
+        self.assertTrue(any("first scan done" in l for l in self.lines), self.lines)
+
+    def test_no_walk_of_the_whole_game_while_playing(self):
+        self.sess.begin()
+        saved, calls = norn_cache.snapshot, []
+        norn_cache.snapshot = lambda *a, **k: calls.append(1)
+        try:
+            self.sess.first_scan()
+        finally:
+            norn_cache.snapshot = saved
+        self.assertEqual((calls, self.sess.first_done), ([], True))
+
+
+class CardHour(test_cache.Base):
+    """A one-hour session from the card: a start-up file that the kernel drops again long before the game exits, a file
+    read late, and storage waits at the start only."""
+
+    STARTUP, LATE = 24, 24
+
+    def setUp(self):
+        super().setUp()
+        self.make("startup.bin", self.STARTUP * MIB)
+        self.make("data/late.bin", self.LATE * MIB)
+        self.sys.io_script = [(0, {"some": 0, "full": 0}), (100, {"some": 40_000_000, "full": 0})]
+        self.psi = self.tmp.name + "/psi"
+        self.pressure(0)
+        self.sys.pressure = {"memory": self.psi}
+        self.old = norn_cache.PAUSE_GIVE_UP_S, norn_sdcache.OTHERS
+
+    def tearDown(self):
+        norn_cache.PAUSE_GIVE_UP_S, norn_sdcache.OTHERS = self.old
+        super().tearDown()
+
+    def pressure(self, value):
+        write(self.psi, "some avg10=%d.00 total=0\nfull avg10=0.00 total=0\n" % value)
+
+    def evict(self):
+        self.sys.cache.pop(self.inodes["startup.bin"], None)
+
+    def hour(self, cls=norn_sdcache.Session, cdir="card", extra=(), start=True):
+        self.cdir = self.tmp.name + "/" + cdir
+        self.sys.cache.clear()                  # as after a reboot
+        del self.sys.advised[:]
+        self.sys.t, self.sys.io_calls = 1000.0, 0
+        script = [(10, "play"), (400, self.evict), (900, self.game_loads("data/late.bin", range(self.LATE))),
+                  (3600, "exit")] + list(extra)
+        if start:
+            script.append((20, self.game_loads("startup.bin", range(self.STARTUP))))
+        io = test_cache.FakeIO(self.sys, script)
+        cls("steam-1", "x", [self.root], io, self.sys, None, self.cdir, 11, self.logs.append).run()
+        return norn_cache.load_profile("steam-1", self.cdir)
+
+    def early(self, prof, rel):
+        e = prof["files"].get(os.path.join(self.root, rel))
+        return {v[1] for v in e["c"].values()} if e else None
+
+    def preloaded(self, rel):
+        return sum(1 for ino, _c in self.sys.advised if ino == self.inodes[rel])
+
+    def test_the_card_session_learns_what_the_desktop_session_learns(self):
+        desktop = self.hour(norn_cache.Session, "desktop")
+        card = self.hour()
+        for prof in (desktop, card):
+            self.assertEqual((self.early(prof, "startup.bin"), self.early(prof, "data/late.bin")), ({1}, {0}))
+        d, c = desktop["waits"][-1], card["waits"][-1]
+        self.assertEqual((c["first3_s"], norn_cache.verdict(c["frac"]), c["cold"]),
+                         (d["first3_s"], norn_cache.verdict(d["frac"]), d["cold"]))
+        self.assertEqual(norn_cache.verdict(c["frac"]), "slow")
+        again = self.hour(start=False, extra=[(20, self.game_loads("startup.bin", range(self.STARTUP)))])
+        self.assertGreater(self.preloaded("startup.bin"), self.STARTUP // 2)
+        self.assertEqual(self.early(again, "startup.bin"), {1})
+
+    def test_only_a_bounded_number_of_other_files_is_opened(self):
+        for i in range(8):
+            self.make("z%d.bin" % i, MIB)
+        norn_sdcache.OTHERS = 3
+        sess = norn_sdcache.Session("steam-1", "x", [self.root], test_cache.FakeIO(self.sys, []), self.sys,
+                                    cdir=self.tmp.name + "/c", log_fn=self.logs.append)
+        sess.begin()
+        sess.first_scan()
+        self.assertEqual(len(sess.looked), 3)
+
+    def test_a_first_scan_given_up_still_learns_and_counts_nothing_as_cached_before(self):
+        self.pressure(50)
+        norn_cache.PAUSE_GIVE_UP_S = 4
+        # the start-up file is loaded while the first scan waits
+        prof = self.hour(start=False, extra=[(2, "play"), (3, self.game_loads("startup.bin", range(self.STARTUP))),
+                                             (30, lambda: self.pressure(0))])
+        self.assertTrue(any("no first scan" in m for m in self.logs), self.logs)
+        self.assertEqual(prof["sessions"], 1)
+        self.assertEqual(self.early(prof, "startup.bin"), {norn_cache.PROBABLE})
+        self.assertEqual(self.early(prof, "data/late.bin"), {norn_cache.PROBABLE})
+        self.assertEqual((prof["waits"][-1]["cold"], prof["hits"]), (False, []))
+        self.hour(start=False)
+        self.assertGreater(self.preloaded("startup.bin"), self.STARTUP // 2)
+
+    def test_a_three_minute_look_given_up_keeps_the_marks_and_the_wait_reading(self):
+        before = self.hour()
+        after = self.hour(extra=[(100, lambda: self.pressure(50)), (600, lambda: self.pressure(0))])
+        self.assertTrue(any("scan given up" in m for m in self.logs), self.logs)
+        self.assertEqual(self.early(after, "startup.bin"), {1})              # not judged late, nor unused
+        score = lambda p: min(v[0] for v in p["files"][os.path.join(self.root, "startup.bin")]["c"].values())
+        self.assertGreaterEqual(score(after), score(before))
+        self.assertLess(after["waits"][-1]["first3_s"], 200)
+
+
 class CardChild(test_cache.RealChild):
     """test_cache's real child tests again, through norn_sdcache with the Steam library on a (fake) card."""
 
@@ -333,7 +507,8 @@ class CardChild(test_cache.RealChild):
         t = self.tmp.name
         make_card(t + "/sys", "mmcblk0", "179:0")
         write(t + "/mounts", "/dev/mmcblk0p1 %s ext4 rw 0 0\n" % self.home)
-        self.env.update(NORN_SYS=t + "/sys", NORN_MOUNTS=t + "/mounts")
+        self.env.update(NORN_SYS=t + "/sys", NORN_MOUNTS=t + "/mounts", NORN_PRESSURE_DIR=t + "/psi")   # none: this
+        # machine's own load must not decide the test
 
     def start(self):
         spec = json.dumps({"appid": "123"})

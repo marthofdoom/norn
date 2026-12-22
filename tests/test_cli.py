@@ -178,7 +178,27 @@ class Games(CliBase):
         self.assertIn("Steam is running", r.stderr)
 
 
+class Plain(unittest.TestCase):
+    def test_no_parser_colours_its_output(self):
+        import argparse
+        sys.path.insert(0, os.path.join(_path.ROOT, "src"))
+        import norn_cli
+        todo, seen = [norn_cli.parser()], 0
+        while todo:
+            p = todo.pop()
+            seen += 1
+            self.assertIs(getattr(p, "color", None), False, p.prog)
+            for a in p._actions:
+                if isinstance(a, argparse._SubParsersAction):
+                    todo.extend(a.choices.values())
+        self.assertGreater(seen, 15)
+
+
 class Doctor(CliBase):
+    def test_doctor_does_not_advise_switching_on_when_the_state_is_unknown(self):
+        row = {r["id"]: r for r in self.js("doctor", "--json")["rows"]}["protection"]
+        self.assertEqual((row["todo"], row["status"]), ("", "Info"))
+
     def test_doctor_names_no_user_host_or_home(self):
         import pwd
         d = self.js("doctor", "--json")
@@ -214,7 +234,7 @@ class OnBus(CliBase):
         super().setUp()
         self.bus.reset()
         self.bus.write("polkit", "yes")
-        self.env["DBUS_SYSTEM_BUS_ADDRESS"] = self.bus.address
+        self.env.update(DBUS_SYSTEM_BUS_ADDRESS=self.bus.address, NORN_SETTLE="0.3")
 
     def helper_status(self, **extra):
         f = {"configured": False, "supported": False, "applied": False, "reason": "not available on the Steam Deck yet",
@@ -265,6 +285,23 @@ class OnBus(CliBase):
         self.assertEqual(self.bus.switches_text(), "PROTECT=on\n")
         self.ok("set", "pause", "off")
         self.assertEqual(self.bus.switches_text(), "PAUSE=off\nPROTECT=on\n")
+
+    def test_on_and_set_say_what_is_really_in_force(self):
+        out = self.ok("on")
+        self.assertIn("Stored: protection is on.", out)
+        self.assertIn("Not in force: the root helper is not running.", out)
+        row = {"configured": True, "supported": False, "applied": False, "reason": "no SD card", "switch": "on"}
+        rows = {"core_split": row, "cache_split": row, "pause": row, "sd_readahead": row}
+        self.helper_status(protect={"on": True, "switch": "on"}, features=rows)
+        self.assertIn("In force: protection is on.", self.ok("on"))
+        out = self.ok("set", "sd_readahead", "on")
+        self.assertIn("Stored: sd_readahead is on.", out)
+        self.assertIn("Not in force now: no SD card.", out)
+        self.helper_status(protect={"on": True, "switch": "on"}, features=rows, layout="",
+                           conf="/etc/norn.conf does not exist")
+        self.assertIn("Not in force: /etc/norn.conf does not exist", self.ok("on"))
+        self.helper_status(protect={"on": False, "switch": "off"}, features=rows)
+        self.assertIn("has not picked it up yet", self.ok("on"))
 
     def test_denied_without_a_terminal_says_what_to_do(self):
         self.bus.write("polkit", "no")

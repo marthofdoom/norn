@@ -74,12 +74,13 @@ only) and `install.sh` from the source. Nothing has been tested with a real game
 ### Proton for frame times
 
 Norn does not need a particular Proton, except for frame times. Detailed frame times (1% and 0.1% lows, stutters)
-require GE-Proton, in a release that contains Norn's frame-time patch
-([pull request](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164), not merged). No release has it yet. Other Proton versions give average frame
-rates only, where they report them.
+require a GE-Proton build with Norn's frame-time patch. GE's own releases do not have it; the patched builds are at
+[marthofdoom/proton-ge-custom](https://github.com/marthofdoom/proton-ge-custom/releases). They are unofficial: please do not
+report problems with them to GE or Valve. Other Proton versions give average frame rates only, where they report them.
 
 Wine's precise log times are wrong once the PC has been up for more than 10.67 days (time asleep not counted), so
-measuring then needs a reboot or a Proton with the fix (the same pull request, not merged yet).
+measuring then needs a reboot or a Proton with the fix: the patched builds have it, and it is proposed to GE in
+[pull request 1164](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164).
 
 ### Debian package
 
@@ -190,7 +191,7 @@ its unit were written by the installer.
 password with `passwd` first if you never did):
 
 ```
-curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.0/deck-install.sh | bash
+curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.1/deck-install.sh | bash
 ```
 
 (The address names a version on purpose: GitHub's `releases/latest` skips pre-releases, and all releases so far are.)
@@ -199,8 +200,8 @@ It asks a few questions, shows what it will do, and then:
 
 - installs Norn's services (system files in `/var/lib/norn-app` and `/etc`, using `sudo`; the read-only system partition
   stays as it is) and your own part in `~/.local` and `~/.config`;
-- downloads the Proton build `GE-Proton11-19-merismus` and, if you say yes, makes it Steam's default (only Steam's
-  default entry changes, with a backup; Steam has to be closed, and in Gaming Mode it is stopped and started for you);
+- if you say yes to it, downloads the patched Proton build `GE-Proton11-19-merismus` and makes it Steam's default (only
+  Steam's default entry changes, with a backup; Steam has to be closed, and in Gaming Mode it is stopped and started for you);
 - sets the three SD card options in `/etc/norn.conf` as you answered.
 
 Options go after `bash -s --`, for example `... | bash -s -- --yes --no-proton`. To update or remove it:
@@ -310,7 +311,7 @@ Norn's is loaded into or attached to the game. It is off until you tick "Measure
 only for games whose launch options use `norn-run` and whose Proton build is recognised, and the results are recorded by
 the watcher. A game whose own `WINEDEBUG` turns something on is not measured. Not tested with a real game.
 
-- Every frame needs the `frametime` debug channel: GE-Proton in a release with Norn's patch, which none is yet (see
+- Every frame needs the `frametime` debug channel: a GE-Proton build with Norn's patch (see
   "Proton for frame times").
 - Other Protons give Wine's `fps` lines where they report them: the average only.
 - Otherwise, and for native Linux games: not measured.

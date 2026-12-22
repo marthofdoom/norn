@@ -1074,7 +1074,8 @@ def file_stat(p):
         return None
 
 
-def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None, probable_cap=1 << 40, cold=None):
+def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None, probable_cap=1 << 40, cold=None,
+          looked=None):
     """Fold one session into the profile. s1 and s2 hold only chunks that were not cached at the first scan s0 (see
     snapshot); stat(path) gives (size, mtime_ns) of a file that is not in info.
     Chunks we did not observe (cached at the start, or preloaded by us) keep their score: their state says nothing about
@@ -1085,7 +1086,9 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
     per session (smaller files first, then shallower paths, then path order), never above their start score unless seen used.
     A probable chunk ages (one launch older) only when it was really observed unused: not cached at the first scan, not
     preloaded, not skipped, and not loaded; it is dropped after PROBABLE_LAUNCHES such launches. Seen in the first scan
-    again on a cold start it starts over (age 0). probable_cap 0 adds none (a warm start); cold defaults to probable_cap > 0."""
+    again on a cold start it starts over (age 0). probable_cap 0 adds none (a warm start); cold defaults to probable_cap > 0.
+    looked: the files the 3-minute scan really looked at, None for all of them. A profile file it did not look at keeps its
+    early marks and is not judged unused: it may have been read early and evicted before the final scan."""
     if cold is None:
         cold = probable_cap > 0
 
@@ -1097,6 +1100,7 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
 
     for p, e in list(prof["files"].items()):
         a, b = s1.get(p, ()), s2.get(p, ())
+        judged = looked is None or p in looked
         for i, v in list(e["c"].items()):
             if v[1] >= PROBABLE:
                 if skip(p, i):
@@ -1104,8 +1108,9 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
                         v[1] = PROBABLE                              # seen in the first scan again: the guess stands
                 elif i in a or i in b:
                     v[0] = min(v[0] + 1.0, SCORE_CAP)               # seen used: an ordinary chunk from now on
-                    v[1] = int(early_all or i in a)
-                else:
+                    if judged:
+                        v[1] = int(early_all or i in a)
+                elif judged:
                     v[1] += 1                                        # observed and not loaded
                     if v[1] - PROBABLE >= PROBABLE_LAUNCHES:
                         del e["c"][i]
@@ -1114,8 +1119,9 @@ def learn(prof, info, s0, s1, s2, preloaded, skipped, early_all=False, stat=None
                 continue
             if i in a or i in b:
                 v[0] = min(v[0] + 1.0, SCORE_CAP)
-                v[1] = early_all or i in a
-            else:
+                if judged:
+                    v[1] = early_all or i in a
+            elif judged:
                 v[0] *= UNUSED
                 if v[0] < SCORE_FLOOR:
                     del e["c"][i]
@@ -1193,6 +1199,7 @@ class Session:
         self.prof = empty_profile()
         self.played = None          # monotonic time of "play"
         self.first_done = False
+        self.looked = None          # see learn()
         self.stopped = False
         self.exited = False
         self.exit_at = None
@@ -1316,8 +1323,7 @@ class Session:
         self.prof = load_profile(self.key, self.cdir)
         self.stats0 = {}
         self.names = {}                 # one string per path for the whole session
-        self.info0, self.s0, capped, _n = snapshot(self.sys, self.roots, self.tick, keep=self.prof["files"], stats=self.stats0,
-                                                   names=self.names, ignore=self.preloaded)
+        self.info0, self.s0, capped = self.scan_baseline()
         self.capped = capped
         self.log("%s: first scan done, %d files with cached parts" % (self.name, len(self.s0)))
         if capped:
@@ -1337,6 +1343,16 @@ class Session:
         self.why = ""
         if order:
             self.preload_start(order)
+
+    def scan_baseline(self):
+        """The first scan: (the profile's files, what is cached now, whether the walk was cut)."""
+        info, cached, capped, _n = snapshot(self.sys, self.roots, self.tick, keep=self.prof["files"], stats=self.stats0,
+                                            names=self.names, ignore=self.preloaded)
+        return info, cached, capped
+
+    def judge(self, s1, s2):
+        """(what counts as cached before the game, whether the start was cold, (held and measurable, used))."""
+        return self.s0, self.cold, hit_numbers(self.prof, self.held, self.s0, s1, s2)
 
     def check_mo2(self):
         """A Mod Organizer 2 appeared after the start (before the game): switch to its profile and folders."""
@@ -1479,13 +1495,14 @@ class Session:
         early_all = not self.first_done
         s1 = self.s1 if self.first_done else s2
         io2 = self.io_now()
-        n, used = hit_numbers(self.prof, self.held, self.s0, s1, s2)
+        s0, cold, (n, used) = self.judge(s1, s2)
         rate = used / n if n >= MIN_HELD else None          # too few held-back chunks to say anything
         # files written during the session (saves, logs, caches) were not loaded: left out
         fresh = out["fresh"]
         drop = lambda snap: {p: c for p, c in snap.items() if p not in fresh} if fresh else snap
-        cap = min(max(self.budget(), 0) // CHUNK, int(PROFILE_CAP * PROBABLE_CAP_SHARE / PROBABLE_ENTRY_BYTES)) if self.cold else 0
-        learn(self.prof, info2, drop(self.s0), drop(s1), drop(s2), self.preloaded, self.skipped, early_all, file_stat, cap, self.cold)
+        cap = min(max(self.budget(), 0) // CHUNK, int(PROFILE_CAP * PROBABLE_CAP_SHARE / PROBABLE_ENTRY_BYTES)) if cold else 0
+        learn(self.prof, info2, drop(s0), drop(s1), drop(s2), self.preloaded, self.skipped, early_all, file_stat, cap, cold,
+              self.looked)
         self.prof["sessions"] += 1
         self.prof["capped"] = capped or self.capped
         self.prof["peak"] = max(self.prof.get("peak", 0), self.peak)

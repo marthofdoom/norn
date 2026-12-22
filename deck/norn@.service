@@ -3,6 +3,8 @@
 Description=Norn memory and CPU priority for games (user id %i)
 
 [Service]
+# the layout is stated here: a missing or refused /etc/norn.conf then applies nothing
+Environment=NORN_LAYOUT=scopes
 ExecStart=/var/lib/norn-app/norn %i
 ExecStopPost=/var/lib/norn-app/norn --reset %i
 Restart=on-failure

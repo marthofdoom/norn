@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-21
 
-- Steam Deck core, not yet tested on a Deck: `LAYOUT=scopes` protects each game's own systemd scope while it runs; a
+For the Steam Deck only; the desktop packages stay at 0.2.0. First test version, not yet tested on a real Deck.
+
+- `deck-install.sh`: installs, updates and removes Norn on SteamOS with one command (docs/DECK-INSTALL.md), and can make a
+  patched GE-Proton Steam's default.
+- Steam Deck core: `LAYOUT=scopes` protects each game's own systemd scope while it runs; a
   `norn` command for a terminal (docs/CLI.md); a master switch (`norn on`, `norn off`); files for the Deck installer in
   `deck/` (docs/DECK.md).
 - SD card options, off by default, not yet tested on a card: more read-ahead, a cap on unwritten data, preloading games on
@@ -24,9 +28,10 @@ Nothing in this release has been tested with a real game.
 - Frame times (experimental, off by default): one switch on the Launch page; the watcher stores each game's average frame
   rate from Wine's debug output, shown in the Cache tab. Nothing is loaded into the game.
 - Detailed frame times (lows, stutters) require GE-Proton in a release with Norn's frame-time patch
-  (https://github.com/GloriousEggroll/proton-ge-custom/pull/1164, not merged; no release has it yet). Other Proton
+  (no release had it when 0.2.0 came out). Other Proton
   versions give average frame rates only, where they report them. Once the PC has been up for more than 10.67 days (sleep
-  not counted), measuring needs a reboot or a Proton with the fix in that pull request.
+  not counted), measuring needs a reboot or a Proton with the fix in
+  https://github.com/GloriousEggroll/proton-ge-custom/pull/1164.
 
 ## 0.1.0 - 2026-12-21
 

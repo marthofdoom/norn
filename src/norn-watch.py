@@ -287,7 +287,14 @@ class Watcher:
 
     def tick(self):
         self.procs = procs = gp.scan()
-        self.scopes = gp.conf_layout() == "scopes"
+        layout, forced = gp.conf_layout(), gp.forced_layout()
+        self.scopes = "scopes" in (layout, forced)
+        nothing = bool(forced) and layout is None       # stated by the unit, not by the settings file: apply nothing
+        if nothing and "layout" not in self.warned:
+            self.warned.add("layout")
+            log("nothing is applied: %s is missing, unreadable, refused or does not say LAYOUT=%s" % (gp.conf_path(), forced))
+        elif not nothing:
+            self.warned.discard("layout")
         key = lambda pid: (pid, procs[pid].start)
         comps = []
         for c in gp.load()[0]:
@@ -300,14 +307,14 @@ class Watcher:
         launchers, ignore = gp.load_launchers()
         games = self.active_games(procs, launchers, ignore)
         # the root helper's signal goes first, before any GameMode D-Bus call (those can block)
-        if any(self.eligible.get((pid, procs[pid].start)) for pid in games):
+        if not nothing and any(self.eligible.get((pid, procs[pid].start)) for pid in games):
             self.touch_signal()
         else:
             self.clear_signal()
         try:
             if self.scopes:                          # its processes live in gaming.slice, which is not there
                 self.cache.stop_all()
-                if gp.sd_preload_on():              # games on an SD card, with a small budget
+                if not nothing and gp.sd_preload_on():              # games on an SD card, with a small budget
                     self.sdcache.update(procs, games)
                 else:
                     self.sdcache.stop_all()
@@ -327,7 +334,7 @@ class Watcher:
             log("frame times error: %r" % (e,))
         try:
             self.storage.tick({key(pid): (gp.appid(procs[pid]), self.scope_dir[key(pid)]) for pid in games
-                               if self.scopes and self.scope_dir.get(key(pid))})
+                               if self.scopes and not nothing and self.scope_dir.get(key(pid))})
         except Exception as e:
             log("storage wait error: %r" % (e,))
         try:
@@ -373,7 +380,7 @@ class Watcher:
 
         # slice membership: root plus descendants not yet in gaming.slice
         done = set()
-        for rpid, name in roots.items():
+        for rpid, name in ({} if nothing else roots).items():
             batch = []
             for pid in gp.descendants(procs, rpid):
                 if pid in done or pid in mine or gp.is_protected(procs[pid]):

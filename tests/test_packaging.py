@@ -28,7 +28,9 @@ class Versions(unittest.TestCase):
         self.assertEqual(sorted(read("packaging/debian/norn.manpages").split()), sorted("debian/" + n for n in pages))
         for n in pages:
             self.assertIn('"norn %s"' % VERSION, read("packaging/debian", n), n)
-        self.assertEqual(set(re.findall(r"norn_([0-9.]+)-1_all\.deb", read("README.md"))), {VERSION})
+        debs = set(re.findall(r"norn_([0-9.]+)-1_all\.deb", read("README.md")))      # one, older after a Deck-only release
+        self.assertEqual(len(debs), 1)
+        self.assertLessEqual([int(n) for n in debs.pop().split(".")], [int(n) for n in VERSION.split(".")])
 
 
 class Debian(unittest.TestCase):

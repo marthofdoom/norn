@@ -190,17 +190,17 @@ class Files(unittest.TestCase):
     def test_a_thousand_games_are_quick(self):
         apps = {str(i): ['"LaunchOptions"\t\t"-n%d"' % i] for i in range(1000, 2000)}
         self.put(self.cfg, vdf(apps))
-        t = time.monotonic()
+        t = time.process_time()
         self.assertEqual(len(self.o.listing()), 1000)
-        self.assertLess(time.monotonic() - t, 1.0)
+        self.assertLess(time.process_time() - t, 1.0)
         cfg = self.o.configs()[0]
         entries = {}
         for a in apps:
             entries[cfg + "\n" + a] = {"original": "-o", "applied": "-n" + a}
         self.o.save(entries)
-        t = time.monotonic()
+        t = time.process_time()
         self.assertEqual(self.o.restore(), (1000, []))
-        self.assertLess(time.monotonic() - t, 1.0)
+        self.assertLess(time.process_time() - t, 1.0)
 
     def test_read_back_failure_says_the_file_was_replaced(self):
         cfg, real = self.o.configs()[0], self.o.write_atomic

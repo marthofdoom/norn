@@ -6,7 +6,7 @@ Untested on real hardware: it has only run against a fake SteamOS tree (`tests/t
 not with `sudo`; it uses `sudo` for the system files only, after its questions.
 
 ```
-curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.0/deck-install.sh | bash
+curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.1/deck-install.sh | bash
 ```
 
 ## Commands and options
@@ -48,8 +48,8 @@ pass `--yes`; without it nothing is changed. `sudo` must then not need a passwor
 ## Steam
 
 Steam rewrites `config.vdf` when it closes, so the default is only changed while it is closed. In Gaming Mode the
-installer asks (the summary says so), masks and stops `steam-launcher.service` (the session would start it again at
-once otherwise), makes the change, unmasks and starts it, also when something fails. It stops Steam once at most, and
+installer asks (the summary says so), masks `steam-launcher.service` (the session would start it again at once
+otherwise), asks Steam to exit the way the service's own stop does, makes the change, unmasks and starts it, also when something fails. It stops Steam once at most, and
 waits until Steam has run for a minute. In Desktop Mode it asks you to quit Steam before `Install now?`; with `--yes` it
 does not ask, leaves the default and says how to set it later. While a game runs it changes nothing there.
 

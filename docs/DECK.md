@@ -20,8 +20,9 @@ tune auto`, by default it only watches) may give a game's scope one thread per p
 the cpuset controller on the way down for that and turns it off again after the game. SD card options (all off by default) are
 described in [CLI.md](CLI.md#sd-card).
 
-The settings file must stay while the service runs: stop `norn@UID.service` before removing `/etc/norn.conf`. If it
-disappears or is refused while the service runs, everything is put back and nothing is applied.
+The Deck's `norn@.service` and `norn-watch.service` also state the layout (`Environment=NORN_LAYOUT=scopes`). With it,
+a `/etc/norn.conf` that is missing, refused or does not say `LAYOUT=scopes` means nothing is applied, at start, while
+running and at `--reset`; what was applied before is put back. The slice layout's writes never happen on a Deck.
 
 The user side reads the mode from `/etc/norn.conf` itself (the helper's status file is in a directory only root can read,
 and the setting has to be known while the helper is not running).

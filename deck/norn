@@ -1,3 +1,4 @@
 #!/bin/sh
 # norn-managed-file
-exec /usr/bin/python3 -I -B /var/lib/norn-app/norn_cli.py "$@"
+# the layout is stated here too, as in the units: without /etc/norn.conf this is still a Deck
+NORN_LAYOUT=scopes exec /usr/bin/python3 -I -B /var/lib/norn-app/norn_cli.py "$@"
