@@ -85,7 +85,7 @@ measuring then needs a reboot or a Proton with the fix: the patched builds have 
 
 ### Debian package
 
-`norn_0.2.0-1_all.deb` (build it with `packaging/build-deb.sh OUTDIR`) contains everything: the root service
+`norn_0.3.0-1_all.deb` (build it with `packaging/build-deb.sh OUTDIR`) contains everything: the root service
 (`norn@UID`), the switches service with its D-Bus and polkit files, the watcher, the window (`/usr/bin/norn`), the tray
 icon, the desktop and AppStream files, the icons and `/etc/norn.conf` (a conffile, every game mode feature off). Programs are
 in `/usr/libexec/norn`, units in `/usr/lib/systemd`, D-Bus and polkit files in `/usr/share`.
@@ -98,7 +98,7 @@ priority, memory protection and window work without it (only the GameMode regist
 `python3-pyqt6.qtsvg`, which draws the tray icon from its own file (Qt's SVG plugin is the fallback).
 
 ```
-sudo apt install ./norn_0.2.0-1_all.deb
+sudo apt install ./norn_0.3.0-1_all.deb
 sudo norn-setup YOURNAME                # enables norn@UID, writes the sysctl file and /etc/gamemode.ini (only if absent or ours)
 sudo norn-setup YOURNAME --game-mode    # the same, and turns the core split and cache split on in /etc/norn.conf
 norn-setup --user                       # as yourself: the watcher service, the systemd drop-ins and ~/.local/bin/norn-run
@@ -132,7 +132,7 @@ only changes a copy that carries the marker line.
 ```
 sudo ./install.sh uninstall             # from the source folder you installed from
 ./install.sh --user uninstall           # as yourself
-sudo apt install ./norn_0.2.0-1_all.deb
+sudo apt install ./norn_0.3.0-1_all.deb
 sudo norn-setup YOURNAME && norn-setup --user
 ```
 
@@ -192,7 +192,7 @@ its unit were written by the installer.
 password with `passwd` first if you never did):
 
 ```
-curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.1/deck-install.sh | bash
+curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.3.0/deck-install.sh | bash
 ```
 
 (The address names a version on purpose: GitHub's `releases/latest` skips pre-releases, and all releases so far are.)

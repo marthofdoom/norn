@@ -697,8 +697,8 @@ class Tuner:
         if now - g.start < WARMUP:
             return self.stop_trial("watching; nothing is tried in the first %d minutes" % (WARMUP // 60))
         if not g.frames or now - g.frames[-1][0] > NO_FRAMES:
-            return self.stop_trial("no frame times: nothing reports every frame of this game (today that takes norn-run, "
-                                   "frame measuring on and a Proton that does; an average alone decides nothing)")
+            return self.stop_trial("no frame times: nothing reports every frame of this game (it takes \"norn set frame_times on\" "
+                                   "and a Proton with the frame-time interface; an average alone decides nothing)")
         if "candidates" not in g.record:
             return self.observe(now, pids, online, cores, background)
         if g.record.get("capped"):

@@ -1,3 +1,13 @@
+norn (0.3.0-1) unstable; urgency=medium
+
+  * Frame times from Proton's frame-time interface, without launch options.
+  * Live tuning of the core layout from frame times; it only watches unless
+    switched to auto.
+  * The health check no longer reads the environment of a game's processes.
+  * Not tested with a real game.
+
+ -- marthofdoom <42224588+marthofdoom@users.noreply.github.com>  Tue, 22 Dec 2026 04:00:00 +0000
+
 norn (0.2.1-1) unstable; urgency=medium
 
   * Steam Deck version (not part of this package) and its shared code.

@@ -6,7 +6,7 @@ Untested on real hardware: it has only run against a fake SteamOS tree (`tests/t
 not with `sudo`; it uses `sudo` for the system files only, after its questions.
 
 ```
-curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.2.1/deck-install.sh | bash
+curl -fsSL https://github.com/marthofdoom/norn/releases/download/v0.3.0/deck-install.sh | bash
 ```
 
 ## Commands and options

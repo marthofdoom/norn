@@ -33,6 +33,12 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-22">
+      <description>
+        <p>Frame times from Proton's frame-time interface without launch options, and live tuning of the core layout, which
+        only watches unless switched to auto. Not tested with a real game.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-21">
       <description>
         <p>Steam Deck version; no change to the desktop window.</p>

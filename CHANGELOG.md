@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-22
 
 - Live tuning, not yet tried with a real game: watches (by default) or, with `norn tune auto`, tries other CPU layouts
   while you play and keeps one only when frames are clearly steadier (docs/TUNING.md). Going back to an older version:

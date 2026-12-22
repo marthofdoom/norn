@@ -14,7 +14,7 @@
 # Everything is in functions and the last line starts it, so a half downloaded script does nothing.
 set -uo pipefail
 PROTON_NAME="GE-Proton11-19-merismus"
-NORN_VERSION="0.2.1"
+NORN_VERSION="0.3.0"
 MARK=norn-managed-file
 REPO=marthofdoom/norn
 PROTON_REPO=marthofdoom/proton-ge-custom

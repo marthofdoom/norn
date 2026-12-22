@@ -15,14 +15,15 @@ confirmed with a real game.
 
 ## What it needs
 
-- Frame times of every frame: `norn-run` in the game's launch options, frame measuring on, and a Proton with the
-  `frametime` debug channel. With only Wine's average frame rate nothing is ever decided.
+- Frame times of every frame: `norn set frame_times on` and a Proton with the frame-time interface (or with the older
+  `frametime` debug channel and `norn-run` in the launch options). With only Wine's average frame rate nothing is ever decided.
 - One game running, in a cgroup of its own that the root helper accepts: a Steam game scope (Steam Deck), or a group
   under `gaming.slice` holding Steam's reaper (desktop; Steam itself shares it there, so it is limited too in a trial).
 
 Everything is read from outside the game: `/proc/PID/task/*/{stat,schedstat}`, `/proc/PID/status`, `/proc/stat`, sysfs
 and the frame log. Nothing is attached to the game or loaded into it. Reading a process's name and command line (as
-`ps` does) is allowed; `environ`, `mem` and `maps` contents of a game are not.
+`ps` does) is allowed; its `environ` and `mem` are never read. (Only `norn doctor` reads the list of files a
+game has loaded, `maps`, to see whether NTsync is in use.)
 
 ## Layouts
 
@@ -85,7 +86,7 @@ Simulated rates (`python3 tests/tune_sim.py 500`) are a check of the method, not
 10 when every fifth does: a candidate block that collapses counts against the candidate.
 
 Frame times reach the tuner through one call per frame (`Tuner.frames`: game, window, time on `CLOCK_MONOTONIC_RAW`,
-frame time); today only norn-run's log feeds it.
+frame time); the frame-time interface or norn-run's log feeds it, never both.
 
 ## The request and the cpuset
 
