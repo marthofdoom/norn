@@ -32,8 +32,10 @@ CPUs, more work than 85 % of them, busy threads that never share a core, a game 
 cores), and the reason is shown.
 
 A layout of your own for the game (or for all games) in `norn game` / the Launch page, `taskset` in the launch options,
-an affinity set by anything else, or `WINE_CPU_TOPOLOGY` in the game's environment (yours or a Proton fix's) turns
-tuning off for it. That variable is the only thing looked for in `/proc/PID/environ`, once per process.
+an affinity set by anything else, or `WINE_CPU_TOPOLOGY` in the launch environment turns tuning off for it. That variable
+is the only thing looked for, once, in `/proc/PID/environ` of Proton's start script (for a game without one: Steam's
+reaper and launch wrapper). The environment of a Windows process, wineserver or wine-preloader is never read, because
+that is the game's memory. So a `WINE_CPU_TOPOLOGY` that a Proton fix sets inside Proton is not seen.
 
 ## Trials
 
@@ -64,7 +66,7 @@ at exactly two points, after 18 and after 36 valid pairs (3 and 6 sessions or mo
 level of 0.02 / (3 measures x k x 2 looks), so at most 2 % false changes per game. It is kept when at least one measure
 has both a median improvement of at least 5 % (1 % low), 10 % (pacing) or 30 % fewer stutters and a p below that level,
 and nothing else suffers: median average frame rate at least 98 %, 1 % low at least 98 %, pacing at least 95 %, stutters
-at most 1.1 times plus 2. If no measure is clearly better at 18 pairs it goes on to 36, unless the median gain is under
+not significantly more often (the same signed-rank test, one-sided, p below 0.05). If no measure is clearly better at 18 pairs it goes on to 36, unless the median gain is under
 2 % (1 % low and pacing, and not 30 % fewer stutters): then, and after 36, the default stays.
 
 Ending early only ever rejects, which cannot add false changes: after 6 pairs with the 1 % low more than 9 % worse and

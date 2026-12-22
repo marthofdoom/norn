@@ -1,7 +1,8 @@
 """The live tuner: does a game get steadier frames with another CPU layout? It learns that (per game build, Proton and CPU) from the time of
 every frame (whatever feeds Tuner.frames) and from what the game's threads do, all read from outside (/proc, sysfs, cgroup files): nothing is
-ever loaded into, attached to or read from the game's memory (one variable, WINE_CPU_TOPOLOGY, is looked for in its
-processes' environment). It runs inside norn-watch; only root/norn applies a layout, on request, to the game's own cgroup. See docs/TUNING.md for the method and its maths."""
+ever loaded into, attached to or read from the game's memory (one variable, WINE_CPU_TOPOLOGY, is looked for in the
+environment of what launches the game, never of the game: see launch_processes). It runs inside norn-watch; only root/norn
+applies a layout, on request, to the game's own cgroup. See docs/TUNING.md for the method and its maths."""
 # norn-managed-file
 import collections
 import json
@@ -208,6 +209,17 @@ def context(appid, argv, proc="/proc"):
     return {"game": build, "proton": proton or "", "cpu": "%s x%d" % (cpu, os.cpu_count() or 0)}
 
 
+def launch_processes(procs, reaper):
+    """The only processes of a Steam tree whose environment may be read: Proton's start script and, for a game without
+    one, Steam's reaper and launch wrapper. Never a Windows process or Wine's own: that would read the game's memory."""
+    tree = [procs[p] for p in gp.descendants(procs, reaper) if p in procs]
+    scripts = [p.pid for p in tree if len(p.argv) > 2 and gp.base(p.argv[0]).startswith("python")
+               and gp.base(p.argv[1]) == "proton" and p.argv[2] in norn_launch.VERBS]
+    return scripts or [p.pid for p in tree
+                       if (p.pid == reaper and gp.is_reaper(p))
+                       or (p.argv and gp.base(p.argv[0]) == "steam-launch-wrapper")]
+
+
 # ---- layouts ---------------------------------------------------------------------------------------
 
 def layout_cpus(name, online, cores, background=None):
@@ -364,7 +376,7 @@ def judge(pairs, strikes=0, candidates=1):
         return "rejected", "no clear improvement"
     if s["fps"] < MAX_FPS_LOSS:
         return "rejected", "average frame rate %+.0f %%" % ((s["fps"] - 1) * 100)
-    if s["low1"] < 0.98 or s["jitter"] < 0.95 or b > 1.1 * a + 2:
+    if s["low1"] < 0.98 or s["jitter"] < 0.95 or signed_rank_p([-x for x in differences(pairs)[2]]) < 0.05:
         return "rejected", "better in one measure, worse in another"
     return "kept", ", ".join(better)
 
@@ -605,12 +617,13 @@ class Tuner:
         self.say(text)
 
     def tick(self, games):
-        """games: {reaper key: (AppId, the game's pids, its cgroup directory or None, pid for the request, argv)}."""
+        """games: {reaper key: (AppId, the game's pids, its cgroup directory or None, pid for the request, argv,
+        launch_processes)}."""
         how = self.settings()
         if how == "off" or len(games) != 1:
             self.drop()
             return
-        key, (appid, pids, group, pid, argv) = next(iter(games.items()))
+        key, (appid, pids, group, pid, argv, launch) = next(iter(games.items()))
         if not str(appid).isdigit():
             self.drop()
             return
@@ -628,7 +641,7 @@ class Tuner:
         if g.record is None:
             self.open_record(appid, argv, now)
         background = self.background(online)
-        why = g.off or user_choice(appid) or self.environment(pids)
+        why = g.off or user_choice(appid) or self.environment(launch)
         cands = g.record.get("candidates")
         # sampled only while there is something left to learn: not without frames, not once all is decided, and in
         # watch mode not once the candidates are chosen
@@ -690,11 +703,12 @@ class Tuner:
             return self.stop_trial(g.off)
         self.say("using %s, as decided" % WORDS[layout])
 
-    def environment(self, pids):
-        """Why the game's environment rules tuning out, or "". Each process is read once and only WINE_CPU_TOPOLOGY is
-        looked for; nothing from it is kept or logged."""
+    def environment(self, launch):
+        """Why the game's launch environment rules tuning out, or "" (also when there is nothing to read). launch: what
+        launch_processes gave. Each is read once and only WINE_CPU_TOPOLOGY is looked for; nothing from it is kept or
+        logged."""
         g = self.game
-        for pid in pids:
+        for pid in launch:
             if pid in g.looked:
                 continue
             try:
@@ -704,7 +718,7 @@ class Tuner:
                 continue
             g.looked.add(pid)
             g.own_topology = g.own_topology or found
-        return "WINE_CPU_TOPOLOGY is set for the game, by you or by a Proton fix" if g.own_topology else ""
+        return "WINE_CPU_TOPOLOGY is set in the game's launch options or Steam's environment" if g.own_topology else ""
 
     def background(self, online):
         """The CPUs the core split keeps background work on right now (none: it is not applied)."""

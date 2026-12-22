@@ -1108,15 +1108,20 @@ def tune_cpus(layout, conf):
 
 def tune_group(pid):
     """The cgroup directory of the game that process belongs to, or None. scopes: the process must be in a Steam game
-    scope. slice: the process must be Steam's reaper, in a group under gaming.slice that is not a companion's."""
+    scope. slice: the process must be Steam's reaper, in a group under gaming.slice that is not a companion's. Arguments are
+    part of a process's memory: they are read only of a process named reaper, never of one of the game's."""
     proc = "%s/%s" % (PROC, pid)
     try:
         if os.stat(proc).st_uid != tune_owner():
             return None
         with open(proc + "/cgroup") as f:
             path = next((l[3:].strip() for l in f if l.startswith("0::")), "")
-        with open(proc + "/cmdline", "rb") as f:
-            argv = f.read(8192).split(b"\0")
+        argv = []
+        if R["layout"] != "scopes":
+            with open(proc + "/comm") as f:
+                if f.read().strip() == "reaper":
+                    with open(proc + "/cmdline", "rb") as c:
+                        argv = c.read(8192).split(b"\0")
     except OSError:
         return None
     parts = path.split("/")

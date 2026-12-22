@@ -29,6 +29,7 @@ class Tune:
 
     def game(self, path, argv=("/s/reaper", "SteamLaunch", "AppId=620"), pid=PID):
         write("%s/proc/%s/cgroup" % (self.tmp.name, pid), "0::%s\n" % path[len(self.cg):])
+        write("%s/proc/%s/comm" % (self.tmp.name, pid), os.path.basename(argv[0]) + "\n")
         write("%s/proc/%s/cmdline" % (self.tmp.name, pid), "\0".join(argv) + "\0")
         write(path + "/cpuset.cpus", "")
 

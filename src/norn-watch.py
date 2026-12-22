@@ -277,13 +277,14 @@ class Watcher:
     def tune_game(self, pid, launchers, ignore):
         """What the live tuner needs of an active game (see norn_tune.Tuner.tick)."""
         p, pids = self.procs[pid], gp.game_pids(self.procs, pid, launchers, ignore)
+        launch = norn_tune.launch_processes(self.procs, pid)
         if self.scopes:         # the request names a process inside the game's own scope
             own = next((x for x in [pid] + pids if norn_sdcache.scope_of(x)), None)
             cg, pid = (norn_sdcache.scope_of(own), own) if own else (None, pid)
         else:
             cg = gp.cgroup_path(pid)
             cg = cg if gp.in_gaming_slice(cg) else None
-        return gp.appid(p), pids, gp.CG + cg if cg else None, pid, p.argv
+        return gp.appid(p), pids, gp.CG + cg if cg else None, pid, p.argv, launch
 
     def tick(self):
         self.procs = procs = gp.scan()

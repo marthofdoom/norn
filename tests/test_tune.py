@@ -1,6 +1,7 @@
 """The live tuner's user side (src/norn_tune.py): the statistics on simulated games with a known truth, the choice of
 candidates, the thread sampler, and whole sessions in a fake world (fake clock, sysfs, cgroup and root helper). No
 process is started that looks like a game, and nothing of this PC's Steam, settings or cgroups is read."""
+import builtins
 import json
 import math
 import os
@@ -65,6 +66,13 @@ class Statistics(unittest.TestCase):
         worse = dict(GOOD, d=GOOD["c"], c=GOOD["d"])
         self.assertEqual(nt.judge([worse] * 6)[0], "rejected")               # early rejection is allowed
         self.assertEqual(nt.judge([GOOD] * 2, nt.STRIKES)[0], "rejected")
+
+    def test_clearly_more_stutters_hold_a_better_layout_back_but_chance_does_not(self):
+        def rows(extra):
+            return [dict(GOOD, c=dict(GOOD["c"], stutters=3 + e)) for e in extra]
+        self.assertEqual(nt.judge(rows([1] * 12 + [0] * 6)), ("rejected", "better in one measure, worse in another"))
+        self.assertEqual(nt.judge(rows([2, -1, 1, -2, 1, -1] * 3 ))[0], "kept")
+        self.assertEqual(nt.judge(rows([3] * 7 + [-2] * 11))[0], "kept")
 
     def test_an_unclear_first_look_goes_on_to_the_second(self):
         maybe = [pair(1.2)] * 11 + [pair(0.8)] * 7           # a median gain of 20 %, but much against it
@@ -269,7 +277,7 @@ class World(unittest.TestCase):
         what all its frame times are multiplied by then."""
         self.sessions += 1
         tuner = tuner or self.tuner()
-        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"])}
+        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], [90])}
         start, t = self.clock, self.clock
         tuner.tick(games)
         lag = None
@@ -418,12 +426,47 @@ class Sessions(World):
         self.assertEqual(self.sampler.calls, calls)
 
     def test_wine_cpu_topology_in_the_environment_is_the_users_choice(self):
-        put(self.tmp.name + "/proc/100/environ", "HOME=/x\0WINE_CPU_TOPOLOGY=4:0,1,2,3\0SECRET=hunter2\0")
+        put(self.tmp.name + "/proc/90/environ", "HOME=/x\0WINE_CPU_TOPOLOGY=4:0,1,2,3\0SECRET=hunter2\0")
         t = self.play(900)
         self.assertIn("WINE_CPU_TOPOLOGY is set", t.state)
         self.assertEqual(self.asked, [])
         self.finish(t)
         self.assertNotIn("hunter2", json.dumps(self.record()))
+
+    def test_only_the_launch_processes_environment_is_ever_opened(self):
+        # the game's own pid (100) has the variable: it must not even be looked at
+        put(self.tmp.name + "/proc/100/environ", "WINE_CPU_TOPOLOGY=4:0,1,2,3\0")
+        put(self.tmp.name + "/proc/90/environ", "HOME=/x\0")
+        opened, real = [], builtins.open
+
+        def spy(path, *a, **k):
+            if str(path).endswith(("/environ", "/mem", "/maps")) or "/map_files" in str(path):
+                opened.append(str(path))
+            return real(path, *a, **k)
+        builtins.open = spy
+        try:
+            self.finish(self.play(900))
+        finally:
+            builtins.open = real
+        self.assertEqual(opened, [self.tmp.name + "/proc/90/environ"])
+        self.assertTrue(self.asked)                 # nothing found: trials as before
+
+    def test_launch_processes_are_the_proton_script_else_reaper_and_wrapper(self):
+        def p(pid, ppid, *argv):
+            x = gp.Proc()
+            x.pid, x.ppid, x.argv, x.comm = pid, ppid, list(argv), os.path.basename(argv[0])[:15]
+            return x
+        reaper = p(1, 0, "/s/reaper", "SteamLaunch", "AppId=620", "--", "/c/proton", "waitforexitandrun", "g.exe")
+        wrapper = p(2, 1, "/s/steam-launch-wrapper", "--", "/c/proton", "waitforexitandrun", "g.exe")
+        script = p(3, 2, "python3", "/c/proton", "waitforexitandrun", "g.exe")
+        wine = [p(4, 3, "/c/files/bin/wineserver"), p(5, 3, "/c/files/bin/wine-preloader", "g.exe"),
+                p(6, 3, "Z:\\g\\g.exe"), p(7, 6, "C:\\windows\\system32\\services.exe")]
+        procs = {x.pid: x for x in [reaper, wrapper, script] + wine}
+        self.assertEqual(nt.launch_processes(procs, 1), [3])
+        del procs[3]
+        native = p(8, 2, "/g/game")
+        procs = {1: reaper, 2: wrapper, 8: native}
+        self.assertEqual(sorted(nt.launch_processes(procs, 1)), [1, 2])
 
     def test_an_unavailable_candidate_is_passed_over(self):
         self.known({"layout": "nobg"}, {"layout": "cores"})          # no core split: nobg cannot be tried
@@ -488,7 +531,7 @@ class Sessions(World):
 
     def test_frames_stopping_and_the_end_of_the_game_drop_the_request(self):
         t = self.play(300)
-        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"])}
+        games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"], [90])}
         for _ in range(100):
             self.play_more = t
             if self.layout():
@@ -532,7 +575,7 @@ class Sessions(World):
             nt.MAX_GAMES = saved
         self.assertEqual(len(os.listdir(d)), 3)
         t = self.tuner()
-        one = ("20", [100], None, 100, [])
+        one = ("20", [100], None, 100, [], [])
         t.tick({1: one, 2: one})
         self.assertIsNone(t.game)
 
