@@ -56,12 +56,16 @@ class Verify(unittest.TestCase):
         self.assertIn("no /dev/ntsync", why)
         self.assertIn("fsync", why)
         put(self.root + "/dev/ntsync", "")
-        put(self.proc + "/103/environ", "PROTON_NO_NTSYNC=1\0")
+        put(self.proc + "/101/environ", "PROTON_NO_NTSYNC=1\0")
         self.assertIn("PROTON_NO_NTSYNC", self.report()["sync"][1])
-        put(self.proc + "/103/environ", "A=1\0")
-        put(self.proc + "/102/environ", "PROTON_NO_NTSYNC=1\0")             # whichever Wine process has it
-        self.assertIn("PROTON_NO_NTSYNC", self.report()["sync"][1])
-        put(self.proc + "/102/environ", "A=1\0")
+        put(self.proc + "/101/environ", "A=1\0")
+        looked, real = [], nv.environ_of
+        self.addCleanup(setattr, nv, "environ_of", real)
+        nv.environ_of = lambda pid, proc: looked.append(pid) or real(pid, proc)
+        for pid in (102, 103):                          # the game and wineserver are never looked into
+            put(self.proc + "/%d/environ" % pid, "PROTON_NO_NTSYNC=1\0")
+        self.assertNotIn("PROTON_NO_NTSYNC", self.report()["sync"][1])
+        self.assertEqual(looked, [101])
         put(self.proton + "/files/bin/wineserver", b"\x7fELF")
         self.assertIn("no NTsync support", self.report()["sync"][1])
 
