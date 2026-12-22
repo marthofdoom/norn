@@ -1,5 +1,6 @@
 """deck/deck-install.sh against a fake SteamOS root (ROOT_PREFIX), a temp HOME and stubbed sudo, systemctl, curl, df and
 passwd on PATH; the release files come from packaging/build-deck.sh run on a small fixture repository."""
+import fcntl
 import hashlib
 import io
 import json
@@ -121,13 +122,15 @@ STUBS = {
 exec "$@\"""",
     # Gaming Mode's Steam: active while $T/gaming and its process exist. The session "upholds" it: a stop without a mask
     # starts it again at once.
-    "systemctl": """up() { mkdir -p "$T/proc/100"; echo steam > "$T/proc/100/comm"; }
+    "systemctl": """up() { mkdir -p "$T/proc/100" "$T/proc/999999000"; echo steam > "$T/proc/100/comm"
+     echo "0::/user.slice/app.slice/steam-launcher.service" > "$T/proc/999999000/cgroup"; }
 case "$*" in
 "--user is-active --quiet gamescope-session.target") [ -e "$T/gaming" ]; exit ;;
 *"-p ActiveState "*) if [ -e "$T/gaming" ] && [ -e "$T/proc/100" ]; then echo active; else echo inactive; fi ;;
 *"-p ActiveEnterTimestampMonotonic "*) echo "${ENTER_US:-0}" ;;
+*"-p MainPID "*) echo 999999000 ;;
 "--user mask --runtime steam-launcher.service") : > "$T/masked" ;;
-"--user unmask --runtime steam-launcher.service") rm -f "$T/masked" ;;
+"--user unmask --runtime steam-launcher.service") rm -f "$T/masked"; [ ! -e "$T/signal" ] || kill -TERM $PPID ;;
 "--user stop steam-launcher.service") rm -rf "$T/proc/100"; [ -e "$T/masked" ] || up ;;
 "--user start steam-launcher.service") [ -e "$T/masked" ] || [ -e "$T/startfail" ] && exit 1; up ;;
 esac
@@ -143,6 +146,9 @@ if [ -n "$out" ]; then cp "$T/www/$f" "$out"; else cat "$T/www/$f"; fi || exit
     "df": 'echo head; case "$2" in */var) a=${VAR_KB:-9000000} ;; *) a=${HOME_KB:-90000000} ;; esac; echo "x 1 1 $a 1% /"',
     "passwd": 'echo "deck ${PW_STATE:-P} 2023-11-17 0 99999 7 -1"',
     "sleep": ":",
+    # Steam's own process (the child of the service's main one): TERM ends it
+    "pgrep": 'echo 999999001',
+    "kill": '[ "$*" != "-TERM 999999001" ] || [ -e "$T/deaf" ] || rm -rf "$T/proc/100"',
 }
 
 
@@ -174,6 +180,8 @@ class Base(unittest.TestCase):
             spit("%s/stub/%s" % (t, name), '#!/bin/sh\n[ %s = df ] || echo "%s $*" | head -c 200 | head -n1 >> "$T/log"\n%s\n'
                  % (name, name, body), 0o755)
         spit(t + "/log", "")
+        os.makedirs(t + "/proc/999999000")
+        spit(t + "/proc/999999000/cgroup", "0::/user.slice/app.slice/steam-launcher.service\n")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -488,7 +496,7 @@ class Proton(Base):
         r = self.ok(answers="y\nn\nn\nn\ny\n")
         self.assertIn("Steam is stopped and started again", r.stdout)
         log = self.log()
-        self.assertLess(log.index("--user stop steam-launcher"), log.index("--user start steam-launcher"))
+        self.assertLess(log.index("kill -TERM"), log.index("--user start steam-launcher"))
         self.assertIn(PROTON.encode(), slurp(self.vdf, "rb"))
 
     def test_steam_open_in_desktop_mode_is_not_touched(self):
@@ -497,7 +505,7 @@ class Proton(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("Steam is still running", r.stderr)
         self.assertEqual(slurp(self.vdf, "rb"), VDF)
-        self.assertNotIn("stop steam-launcher", self.log())
+        self.assertNotIn("kill -TERM", self.log())
 
     def test_a_running_game_is_never_stopped(self):
         self.process(100, "steam")
@@ -507,7 +515,7 @@ class Proton(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("a game is running", r.stderr)
         self.assertEqual(slurp(self.vdf, "rb"), VDF)
-        self.assertNotIn("stop steam-launcher", self.log())
+        self.assertNotIn("kill -TERM", self.log())
         self.assert_installed()
 
 
@@ -575,11 +583,65 @@ class Review(Base):
         self.ok("--yes", ENTER_US=str(int((time.monotonic() - 10) * 1e6)))     # started 10 s ago
         log = self.log()
         self.assertRegex(log, r"sleep 5[0-5]\n")
-        order = [log.index("sleep 5"), log.index("--user mask --runtime"), log.index("--user stop steam"),
+        order = [log.index("sleep 5"), log.index("--user mask --runtime"), log.index("kill -TERM 999999001"),
                  log.index("--user unmask --runtime"), log.index("--user start steam")]
         self.assertEqual(order, sorted(order))
-        self.assertEqual(log.count("--user stop steam"), 1)
+        self.assertEqual(log.count("kill -TERM"), 1)
+        self.assertNotIn("--user stop steam", log)
         self.assertIn(PROTON.encode(), slurp(self.vdf, "rb"))
+        self.assertFalse(os.path.exists(self.t + "/masked"))
+
+    def test_the_unit_is_stopped_only_when_steam_does_not_exit(self):
+        self.process(100, "steam")
+        spit(self.t + "/gaming", "")
+        spit(self.t + "/deaf", "")
+        self.ok("--yes")
+        log = self.log()
+        self.assertLess(log.index("kill -TERM 999999001"), log.index("--user stop steam-launcher"))
+        self.assertEqual(log.count("sleep 1\n"), 60)
+
+    def test_a_signal_during_the_restart_does_not_leave_steam_stopped(self):
+        self.process(100, "steam")
+        spit(self.t + "/gaming", "")
+        spit(self.t + "/signal", "")
+        self.run_script("--yes")
+        self.assertTrue(os.path.exists(self.t + "/proc/100"))
+        self.assertIn("--user start steam-launcher", self.log())
+
+    def test_update_runs_the_text_it_checked_not_a_file(self):
+        self.ok("--yes", "--no-proton")
+        spit(self.t + "/stub/sha256sum", '#!/bin/sh\nPATH=/usr/bin:/bin sha256sum "$@" || exit\n'
+             'case $1 in */deck-install.sh) echo "echo CHANGED; exit 0" > "$1" ;; esac\n', 0o755)
+        r = self.ok("update", "--yes")
+        self.assertNotIn("CHANGED", r.stdout)
+        self.assertIn("Norn %s is installed" % NEXT, r.stdout)
+        with open("%s/www/v%s/deck-install.sh" % (self.t, NEXT), "a") as f:
+            f.write("\n")
+        self.assertIn("checksum of deck-install.sh", self.run_script("update", "--yes").stderr)
+        self.assertLess(os.path.getsize(SCRIPT), 120000)          # it has to fit in one argument of bash -c
+
+    def test_a_kept_conf_is_not_a_leftover(self):
+        self.ok("--yes", "--no-proton")
+        spit(self.p("/etc/norn.conf"), self.conf() + "# edited\n")
+        self.ok("--uninstall", "--yes")
+        spit(self.t + "/log", "")
+        r = self.ok("--uninstall", "--yes")
+        self.assertNotIn("is gone", r.stderr)
+        self.assertNotIn("sudo /bin/bash", self.log())
+
+    def test_a_locked_marker_belongs_to_a_run_at_work(self):
+        marker = self.h(".local/share/norn/deck-steam-masked")
+        spit(marker, "")
+        spit(self.t + "/masked", "")
+        with open(marker) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.run_script("proton", "status")
+        self.assertTrue(os.path.exists(self.t + "/masked"))
+
+    def test_a_leftover_mask_is_cleared_though_its_process_number_is_in_use(self):
+        spit(self.h(".local/share/norn/deck-steam-masked"), "%d\n" % os.getpid())
+        spit(self.t + "/masked", "")
+        self.run_script("proton", "status")
         self.assertFalse(os.path.exists(self.t + "/masked"))
 
     def test_a_leftover_mask_is_cleared(self):

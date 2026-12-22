@@ -452,12 +452,13 @@ root_install() {
     [ "$rc" = 0 ] || return 4
 }
 
-# Norn's files in /etc, for when the list of installed files is gone.
+# Norn's files in /etc, for when the list of installed files is gone. Not /etc/norn.conf: without the list it is kept as
+# yours, so it is nothing left to remove.
 leftovers() {
     local f
     for f in "$RP"/etc/systemd/system/norn@.service "$RP"/etc/systemd/system/norn-control.service \
              "$RP"/etc/dbus-1/system.d/io.github.marthofdoom.norn.* "$RP"/etc/dbus-1/system-services/io.github.marthofdoom.norn.* \
-             "$RP"/etc/polkit-1/actions/io.github.marthofdoom.norn.* "$RP"/etc/atomic-update.conf.d/norn.conf "$RP"/etc/norn.conf; do
+             "$RP"/etc/polkit-1/actions/io.github.marthofdoom.norn.* "$RP"/etc/atomic-update.conf.d/norn.conf; do
         grep -qs "$MARK" "$f" && echo "$f"
     done
 }
@@ -503,7 +504,7 @@ check_system() {
     [ "$id" = steamos ] || die "this installer is for SteamOS only (this system is \"$id\")"
     [ "$(printf '%s\n' 3.9 "$ver" | sort -V | head -n1)" = 3.9 ] || die "SteamOS 3.9 or later is needed (this is $ver)"
     [ "$(uname -m)" = x86_64 ] || die "only x86_64 is supported"
-    for t in python3 curl tar sha256sum sha512sum sudo systemctl mktemp df awk; do
+    for t in python3 curl tar sha256sum sha512sum sudo systemctl mktemp df awk flock pgrep; do
         command -v "$t" >/dev/null 2>&1 || die "the program $t is missing"
     done
 }
@@ -602,27 +603,29 @@ unmask_steam() {
     else warn "could not unmask Steam: run  systemctl --user unmask --runtime steam-launcher.service"; fi
 }
 
-# A run that was killed may have left Steam masked.
+# A run that was killed may have left Steam masked. A run at work holds a lock on the marker (process numbers get reused).
 clear_leftover_mask() {
-    local pid
     [ -f "$MASKED" ] || return 0
-    pid=$(cat "$MASKED")
-    [ -n "$pid" ] && [ "$pid" != $$ ] && kill -0 "$pid" 2>/dev/null && return 0          # another run is at work
+    flock -n "$MASKED" true 2>/dev/null || return 0
     unmask_steam
     ! systemctl --user is-active --quiet gamescope-session.target || systemctl --user start steam-launcher.service \
         || warn "could not start Steam"
 }
 
 restart_steam() {
+    local rc=0
     [ -n "$STEAM_STOPPED" ] || return 0
-    STEAM_STOPPED=
+    trap '' INT TERM HUP PIPE                         # nothing may come between the unmask and the start
     unmask_steam
     if systemctl --user start steam-launcher.service; then note "Steam was started again"
     else
-        STEAM_FAILED=1
+        STEAM_FAILED=1 rc=1
         warn "Steam could NOT be started again: run  systemctl --user start steam-launcher.service"
-        return 1
     fi
+    STEAM_STOPPED=
+    exec 9>&-                                         # the marker's lock
+    [ -n "$CLEANING" ] || { trap 'exit 130' INT TERM HUP; trap - PIPE; }
+    return "$rc"
 }
 
 wait_session_age() {
@@ -636,13 +639,27 @@ print(int(time.monotonic() - int(sys.argv[1]) / 1e6))' "$since" 2>/dev/null) || 
     sleep $((65 - age))
 }
 
+# Masking reloads the unit, which loses Valve's KillMode, KillSignal, ExecStop and ExecStopPost: a plain stop would send
+# TERM to every Steam process. So this does what Valve's ExecStop does, TERM to the child of the service's main process,
+# and stops the unit only if that was not enough. Valve's ExecStopPost (steam-short-session-tracker --track-stopped) does
+# not run then. The session is over 60 s old by now, so its only lost effect is deleting the counter file: that is left.
 stop_steam() {
+    local main child i
     STEAM_USED=1
+    mkdir -p "$(dirname "$MASKED")" && exec 9>>"$MASKED" && flock -n 9 || return 1
+    main=$(systemctl --user show -p MainPID --value steam-launcher.service)      # before the mask
     STEAM_STOPPED=1                                   # before the mask: every way out undoes it
-    mkdir -p "$(dirname "$MASKED")" && echo $$ >"$MASKED" || return 1
     systemctl --user mask --runtime steam-launcher.service || return 1
     stop_at steam-masked
-    systemctl --user stop steam-launcher.service
+    if [[ $main =~ ^[1-9][0-9]*$ ]] && grep -qs '/steam-launcher\.service$' "${NORN_PROC:-/proc}/$main/cgroup"; then
+        child=$(pgrep -P "$main")
+        env kill -TERM ${child:-$main} 2>/dev/null
+        for ((i = 0; i < 60; i++)); do
+            gaming_mode || return 0
+            sleep 1
+        done
+    fi
+    ! gaming_mode || systemctl --user stop steam-launcher.service
 }
 
 # with_steam_closed COMMAND...: run it while Steam is closed, stopping Steam in Gaming Mode. A running game is never stopped.
@@ -1014,12 +1031,20 @@ do_update() {
     [ -z "$DRY" ] || flags+=(--dry-run)
     [ -z "$NO_PROTON" ] || flags+=(--no-proton)
     [ -z "$NO_SD" ] || flags+=(--no-sd)
-    get_release "$target" deck-install.sh
-    NORN_UPDATE_CHILD=1 bash "$WORK/deck-install.sh" update --version "$target" ${flags[@]+"${flags[@]}"}
+    # the script is run from the very text that was checked, never from a file
+    local url=https://github.com/$REPO/releases/download/v$target sums text want got
+    sums=$(fetch_text "$url/SHA256SUMS") || exit 1
+    text=$(fetch_text "$url/deck-install.sh" && echo .) || exit 1       # the dot keeps the last newlines
+    text=${text%.}
+    want=$(awk '$2 == "deck-install.sh" || $2 == "*deck-install.sh" {print $1; exit}' <<<"$sums")
+    got=$(printf '%s' "$text" | sha256sum | awk '{print $1}')
+    [ -n "$want" ] && [ "$want" = "$got" ] || die "the checksum of deck-install.sh does not match; nothing was run"
+    NORN_UPDATE_CHILD=1 bash -c "$text" deck-install.sh update --version "$target" ${flags[@]+"${flags[@]}"}
 }
 
 cleanup() {
     trap '' INT TERM HUP PIPE
+    CLEANING=1
     restart_steam
     [ -z "$PROTON_TMP" ] || rm -rf "${PROTON_TMP:?}"
     [ -z "$WORK" ] || rm -rf "${WORK:?}"
@@ -1028,7 +1053,7 @@ cleanup() {
 main() {
     local cmd= sub= uninstall=
     YES= DRY= NO_PROTON= NO_SD= JSON= VERSION= UPDATE= WORK= PROTON_TMP= HAVE_TTY= SUM=
-    STEAM_STOPPED= STEAM_USED= STEAM_FAILED= STEAM_OK=
+    STEAM_STOPPED= STEAM_USED= STEAM_FAILED= STEAM_OK= CLEANING=
     while [ $# -gt 0 ]; do
         case $1 in
             --yes) YES=1 ;;
