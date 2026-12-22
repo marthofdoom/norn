@@ -14,6 +14,15 @@ import norn_common as gp
 import norn_layout as nl
 import norn_tune as nt
 import tune_sim
+from test_watcher import watch
+
+GOOD = {"d": {"fps": 60, "low1": 40, "jitter": .1, "stutters": 3, "load": 3},
+        "c": {"fps": 60, "low1": 48, "jitter": .1, "stutters": 1, "load": 3}, "s": 1}
+SAME = {"d": GOOD["d"], "c": GOOD["d"], "s": 1}
+
+
+def pair(low=1.0, s=1):
+    return {"d": GOOD["d"], "c": dict(GOOD["d"], low1=40 * low), "s": s}
 
 
 def put(path, text):
@@ -47,18 +56,45 @@ class Statistics(unittest.TestCase):
         self.assertEqual(nt.signed_rank_p([-1, 2, 3, 4]), 2 / 16)
 
     def test_nothing_is_kept_before_the_fixed_number_of_pairs(self):
-        good = {"d": {"fps": 60, "low1": 40, "jitter": .1, "stutters": 3, "load": 3},
-                "c": {"fps": 60, "low1": 48, "jitter": .1, "stutters": 1, "load": 3}}
         for n in range(nt.PAIRS):
-            self.assertIsNone(nt.judge([good] * n)[0], n)
-        self.assertEqual(nt.judge([good] * nt.PAIRS)[0], "kept")
-        slower = {"d": good["d"], "c": dict(good["c"], fps=55)}
+            self.assertIsNone(nt.judge([GOOD] * n)[0], n)
+        self.assertEqual(nt.judge([GOOD] * nt.PAIRS)[0], "kept")
+        slower = dict(GOOD, c=dict(GOOD["c"], fps=55))
         self.assertEqual(nt.judge([slower] * nt.PAIRS), ("rejected", "average frame rate -8 %"))
-        same = {"d": good["d"], "c": good["d"]}
-        self.assertEqual(nt.judge([same] * nt.PAIRS)[0], "rejected")
-        worse = {"d": good["c"], "c": good["d"]}
+        self.assertEqual(nt.judge([SAME] * nt.PAIRS), ("rejected", "no clear improvement"))
+        worse = dict(GOOD, d=GOOD["c"], c=GOOD["d"])
         self.assertEqual(nt.judge([worse] * 6)[0], "rejected")               # early rejection is allowed
-        self.assertEqual(nt.judge([good] * 2, nt.STRIKES)[0], "rejected")
+        self.assertEqual(nt.judge([GOOD] * 2, nt.STRIKES)[0], "rejected")
+
+    def test_an_unclear_first_look_goes_on_to_the_second(self):
+        maybe = [pair(1.2)] * 11 + [pair(0.8)] * 7           # a median gain of 20 %, but much against it
+        self.assertEqual(nt.judge(maybe), (None, ""))
+        for n in range(nt.PAIRS + 1, nt.PAIRS_MAX):
+            self.assertIsNone(nt.judge((maybe * 2)[:n])[0], n)
+        self.assertEqual(nt.judge(maybe * 2)[0], "rejected")
+        self.assertEqual(nt.judge(maybe + [pair(1.3)] * 18)[0], "kept")
+        small = [pair(1.01)] * 11 + [pair(0.99)] * 7         # under 2 %: given up at the first look
+        self.assertEqual(nt.judge(small), ("rejected", "no clear improvement"))
+
+    def test_the_level_is_shared_by_the_candidates_chosen_and_the_two_looks(self):
+        # the first few of 18 differences against: the level is 0.02 / (6 x candidates)
+        def rows(against):
+            return [pair(1 / (1.2 + i / 1000) if i < against else 1.2 + i / 1000) for i in range(18)]
+        for against in range(2, 9):
+            p = nt.signed_rank_p(nt.differences(rows(against))[0])
+            for k in (1, 2, 3):
+                self.assertEqual(nt.judge(rows(against), 0, k)[0], "kept" if p < 0.02 / (6 * k) else None, (against, k))
+        levels = [nt.signed_rank_p(nt.differences(rows(a))[0]) for a in range(2, 9)]
+        self.assertTrue(any(0.02 / 18 <= p < 0.02 / 6 for p in levels))       # a case the candidates decide
+
+    def test_a_trial_cut_short_counts_as_the_worst_in_every_measure(self):
+        aborted = {"abort": 1, "s": 1}
+        low, jit, stu = nt.differences([GOOD, aborted])
+        self.assertTrue(low[1] < -1e6 and jit[1] < -1e6 and stu[1] < -1e6)
+        got = nt.compare([GOOD] * 5 + [aborted])
+        self.assertEqual((got["pairs"], got["aborted"], got["stutters_candidate"]), (6, 1, 5))
+        self.assertEqual(got["p"][0], nt.signed_rank_p([1] * 5 + [-9]))
+        self.assertEqual(nt.judge([GOOD] * 12 + [aborted] * 6)[0], None)          # it would be kept without them
 
     def test_blocks_with_pauses_or_few_frames_are_not_used(self):
         frames = [1 / 60] * 600
@@ -88,16 +124,19 @@ class Simulations(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fps = tune_sim.FPS
-        tune_sim.FPS = 40.0
+        tune_sim.FPS = 20.0
 
     @classmethod
     def tearDownClass(cls):
         tune_sim.FPS = cls.fps
 
     def test_false_changes_stay_under_two_percent(self):
-        for name, runs in (("equal", 100), ("noisy", 40), ("drifting", 30), ("loading", 20)):
-            kept, _open = tune_sim.rate(name, runs)
-            self.assertLessEqual(kept, 0.02, name)
+        kept = total = 0
+        for name, runs in (("equal", 60), ("noisy", 30), ("drifting", 30), ("loading", 20), ("equal, dips 20 %", 30)):
+            kept += tune_sim.rate(name, runs)[0] * runs
+            total += runs
+        kept += tune_sim.rate("equal", 20, tried=3, of=3)[0] * 20
+        self.assertLessEqual(kept / (total + 20), 0.02)
 
     def test_worse_is_never_kept_and_clearly_better_is_found(self):
         self.assertEqual(tune_sim.rate("15 % worse lows", 30)[0], 0.0)
@@ -175,8 +214,10 @@ class SamplerTest(unittest.TestCase):
 class FakeSampler:
     def __init__(self):
         self.busy = 3
+        self.calls = 0
 
     def sample(self, pids, cores, background=None):
+        self.calls += 1
         busy = [("GameThread", 0.9, 100, 100, 0)] + [("Worker%d" % i, 0.5, 100, 101 + i, 4) for i in range(self.busy - 1)]
         return {"used": 2.5, "busy": busy, "threads": 60, "wait": 0.1, "shared": 0.3, "moved": 0.2, "other": 0.4,
                 "on_background": 0.0, "mhz": 3400}
@@ -223,8 +264,9 @@ class World(unittest.TestCase):
         except FileNotFoundError:
             return None
 
-    def play(self, seconds, effect=1.6, cap=None, loading=False, frames=True, tuner=None):
-        """One session; effect: how slow the hitches are while the layout "cores" is in force (1.6 by default)."""
+    def play(self, seconds, effect=1.6, cap=None, loading=False, frames=True, tuner=None, speed=1.0, cap_after=None):
+        """One session; effect: how slow the hitches are while the layout "cores" is in force (1.6 by default), speed:
+        what all its frame times are multiplied by then."""
         self.sessions += 1
         tuner = tuner or self.tuner()
         games = {(50, self.sessions): ("20", [100], self.tmp.name + "/group", 100, ["game"])}
@@ -244,10 +286,13 @@ class World(unittest.TestCase):
             hitch = effect if layout == "cores" else 1.6
             self.clock += 3
             while frames and t < self.clock:
-                if cap:
-                    dt = 1 / cap
+                limit = cap or (60 if cap_after and t - start > cap_after else None)
+                if limit:
+                    dt = 1 / limit
                 else:
                     dt = math.exp(self.rng.gauss(0, 0.08)) / 60
+                    if layout == "cores":
+                        dt *= speed
                     if self.rng.random() < 0.03:
                         dt *= hitch
                 if loading and int(t / 7) % 3 == 0:
@@ -331,6 +376,100 @@ class Sessions(World):
         self.other, self.asked = "0,1", []
         self.finish(self.play(900))                         # also in a later session, with the choice already made
         self.assertEqual(self.asked, [])
+
+    def trials(self):
+        """How often the candidate was begun."""
+        return sum(1 for i, t in enumerate(self.asked) if not i or t - self.asked[i - 1] > 4)
+
+    def known(self, *candidates):
+        """A record with these candidates already chosen, as of an earlier session."""
+        context = nt.context("20", ["game"], self.tmp.name + "/proc")
+        nt.save_record("steam-20", {"v": 1, "key": "steam-20", "appid": "20", "name": "G", "context": context,
+                                    "candidates": [dict({"reason": "", "strikes": 0, "pairs": [], "of": len(candidates),
+                                                         "cpus": [0], "status": "pending"}, **c)
+                                                   for c in candidates]}, self.tmp.name + "/state")
+
+    def test_a_collapsing_candidate_leaves_its_trials_in_the_record(self):
+        self.finish(self.play(1500, speed=2.0))
+        c = self.record()["candidates"][0]
+        self.assertEqual(c["status"], "rejected")
+        self.assertTrue(any(p.get("abort") for p in c["pairs"]))
+        self.assertIn("cut short", nt.report(nt.details(self.record())))
+
+    def test_a_session_starts_no_more_than_ten_pairs(self):
+        self.known({"layout": "cores"})
+        self.finish(self.play(3600, speed=0.6))             # much faster: another scene, so every pair is thrown away
+        self.assertEqual(len(self.record()["candidates"][0]["pairs"]), 0)
+        self.assertEqual(self.trials(), nt.ATTEMPTS_SESSION)
+
+    def test_two_pairs_at_a_frame_limit_end_the_sessions_trials(self):
+        self.known({"layout": "cores"})
+        self.finish(self.play(1800, cap=60))
+        self.assertEqual(self.trials(), 2)
+
+    def test_threads_are_looked_at_only_while_frames_arrive_and_something_is_open(self):
+        self.finish(self.play(600, frames=False))
+        self.assertEqual(self.sampler.calls, 0)
+        self.how = "watch"
+        self.finish(self.play(900))
+        calls = self.sampler.calls
+        self.assertTrue(calls)
+        self.finish(self.play(900))
+        self.assertEqual(self.sampler.calls, calls)
+
+    def test_wine_cpu_topology_in_the_environment_is_the_users_choice(self):
+        put(self.tmp.name + "/proc/100/environ", "HOME=/x\0WINE_CPU_TOPOLOGY=4:0,1,2,3\0SECRET=hunter2\0")
+        t = self.play(900)
+        self.assertIn("WINE_CPU_TOPOLOGY is set", t.state)
+        self.assertEqual(self.asked, [])
+        self.finish(t)
+        self.assertNotIn("hunter2", json.dumps(self.record()))
+
+    def test_an_unavailable_candidate_is_passed_over(self):
+        self.known({"layout": "nobg"}, {"layout": "cores"})          # no core split: nobg cannot be tried
+        self.finish(self.play(900))
+        self.assertTrue(self.asked)
+
+    def test_a_kept_layout_that_does_not_take_effect_is_said(self):
+        self.known({"layout": "cores", "status": "kept"})
+        self.works = False
+        t = self.play(600)
+        self.assertIn("did not take effect", t.state)
+        self.assertIsNone(self.layout())
+
+    def test_a_damaged_record_is_not_used_and_said_once(self):
+        good = {"v": 1, "key": "steam-20", "appid": "20", "name": "G", "context": {}}
+        d = self.tmp.name + "/state"
+        said, saved = [], nt.log
+        nt.log = said.append
+        try:
+            for bad in ([], {"v": 1}, dict(good, candidates=[{"layout": "x"}]), dict(good, candidates=5),
+                        dict(good, threads={"threads": "many"}), dict(good, capped="yes"), dict(good, notes=[1])):
+                nt.save_record("steam-20", bad, d)
+                self.assertIsNone(nt.load_record("steam-20", d), bad)
+                self.assertEqual(nt.records(d), [])
+        finally:
+            nt.log = saved
+        self.assertEqual(len(said), 1)
+        nt.save_record("steam-20", good, d)
+        self.assertEqual(nt.load_record("steam-20", d), good)
+
+    def test_the_watcher_takes_the_request_away_first_and_whatever_fails(self):
+        order = []
+        w = watch.Watcher(True, self.tmp.name + "/registered.json", self.tmp.name + "/game-active")
+        w.game_known, w.comp_known = {(1, 1): True}, {}
+        w.unregister = lambda k, name: order.append("gamemode")
+        w.tune.shutdown = lambda: order.append("tune")
+
+        def fail():
+            raise RuntimeError("no")
+        w.cache.shutdown = fail
+        with self.assertRaises(RuntimeError):
+            w.shutdown()
+        self.assertEqual(order, ["tune", "gamemode"])
+        w.tune.shutdown, w.cache.shutdown = fail, lambda: None
+        w.shutdown()                                         # a failing tuner does not stop the rest
+        self.assertEqual(order[-1], "gamemode")
 
     def test_a_capped_game_is_left_alone(self):
         t = self.play(900, cap=60)

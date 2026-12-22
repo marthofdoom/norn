@@ -198,6 +198,71 @@ class Slice(Tune, Base):
         self.assertEqual(self.ctl(self.gaming), "+cpuset")
 
 
+class Careful(Tune, Base):
+    """What must never be lost: the original value, and other people's pinning."""
+
+    def setUp(self):
+        super().setUp()
+        fake_sys(self.tmp.name + "/sys", cores=8, groups=2)
+        self.g = self.gaming + "/app-steam-1.scope"
+        self.with_gaming()
+        self.game(self.g)
+        for d in (self.cg, self.cg + "/user.slice", self.user, self.usercg, self.gaming):
+            write(d + "/cgroup.subtree_control", "cpu memory")
+        self.set_game(True)
+        self.write_conf("TUNE=auto\n")
+        self.f = self.g + "/cpuset.cpus"
+
+    @unittest.skipIf(os.getuid() == 0, "root may write any file")
+    def test_a_refused_change_of_layout_does_not_lose_the_original(self):
+        self.request("cores %s\n" % PID)
+        pr = self.start(RUN_OWNER=str(os.getuid()))
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == "0-7"))
+        os.chmod(self.f, 0o444)                                  # the kernel refuses, as it were
+        self.request("l3 %s\n" % PID)
+        self.assertFalse(wait_for(lambda: self.set_of(self.g) != "0-7", 1))
+        self.assertEqual(self.state()["cpus"][self.f]["orig"], "")
+        os.unlink(self.request("x"))
+        os.chmod(self.f, 0o644)
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == ""))
+        self.stop(pr)
+
+    def test_one_layout_to_another_goes_through_the_original(self):
+        self.request("cores %s\n" % PID)
+        pr = self.start(RUN_OWNER=str(os.getuid()))
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == "0-7"))
+        self.request("l3 %s\n" % PID)
+        self.assertTrue(wait_for(lambda: self.set_of(self.g) == "4-7,12-15"))
+        out = self.stop(pr)
+        self.assertLess(out.index("back to the default"), out.index("-> 4-7,12-15"))
+        self.assertEqual(self.set_of(self.g), "")
+
+    def test_a_group_with_cpus_of_its_own_is_left_alone(self):
+        write(self.f, "0-3")
+        self.request("cores %s\n" % PID)
+        self.once()
+        self.assertEqual(self.set_of(self.g), "0-3")
+
+    def test_the_controller_stays_on_above_someone_elses_pinning(self):
+        other = self.cg + "/system.slice"
+        write(other + "/cpuset.cpus", "0-1")
+        self.request("cores %s\n" % PID)
+        self.once()
+        self.assertEqual(self.set_of(self.g), "0-7")
+        r = self.run_helper("--reset", UID)
+        self.assertEqual((r.returncode, self.set_of(self.g), self.set_of(other)), (0, "", "0-1"), r.stderr)
+        self.assertEqual(self.ctl(self.cg), "+cpuset")           # system.slice hangs off the root group
+        for d in (self.usercg, self.gaming):
+            self.assertEqual(self.ctl(d), "-cpuset", d)
+
+    def test_the_status_says_which_mode_the_helper_uses(self):
+        for conf, sw, want in (("TUNE=auto\n", None, "auto"), ("TUNE=off\n", None, "off"), ("", None, "watch")):
+            self.write_conf(conf)
+            self.once()
+            with open("%s/state/%s.status" % (self.tmp.name, UID)) as f:
+                self.assertEqual(json.load(f)["tune"], {"mode": want}, conf)
+
+
 class SameRules(unittest.TestCase):
     def test_root_and_watcher_agree_on_every_layout(self):
         import importlib.machinery
@@ -236,12 +301,13 @@ class Cli(test_cli.CliBase):
             "threads": {"threads": 40, "busy": 3, "busy_p90": 4, "used": 2.1, "used_p90": 2.5, "busiest": "Main",
                         "busiest_share": 0.9, "main_share": 0.9, "shared": 0.2, "moved": 0.1, "other": 0.3, "wait": 0,
                         "on_background": 0, "mhz": 3000},
-            "candidates": [{"layout": "cores", "cpus": [0, 1, 2, 3], "status": "pending", "reason": "", "strikes": 0,
+            "candidates": [{"layout": "cores", "cpus": [0, 1, 2, 3], "status": "pending", "reason": "", "strikes": 0, "of": 1,
                             "pairs": [pair] * 7}]}, self.t + "/tune")
 
     def test_status_show_and_reset(self):
         d = self.js("tune", "--json")
-        self.assertEqual((d["mode"], d["games"][0]["appid"]), ("watch", "620"))
+        self.assertEqual((d["mode"], d["helper_mode"], d["games"][0]["appid"]), ("watch", None, "620"))
+        self.assertIn("the root helper uses: not known", self.ok("tune"))
         self.assertIn("7 of 18 pairs", self.ok("tune", "status"))
         d = self.js("tune", "show", "620", "--json")
         c = d["candidates"][0]
@@ -279,6 +345,13 @@ class Switch(test_cli.CliBase):
         self.env.pop("NORN_TUNE_MODE", None)
         self.env["NORN_SWITCH_DIR"] = self.bus.sw
         self.env["NORN_TUNE_STATE"] = self.t + "/tune"
+
+    def test_the_helpers_own_mode_is_shown(self):
+        feature = {"configured": False, "supported": False, "applied": False, "reason": "", "switch": None}
+        self.bus.status_file(text=json.dumps({"version": 1, "conf": "ok", "tune": {"mode": "auto"},
+                                              "features": {"core_split": feature}}))
+        self.assertEqual(self.js("tune", "--json")["helper_mode"], "auto")
+        self.assertIn("the root helper uses: auto", self.ok("tune"))
 
     def test_the_mode_is_stored_by_the_control_service(self):
         self.ok("set", "pause", "off")

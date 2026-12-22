@@ -12,7 +12,9 @@ For the Steam Deck only; the desktop packages stay at 0.2.0. First test version,
 - SD card options, off by default, not yet tested on a card: more read-ahead, a cap on unwritten data, preloading games on
   the card into spare memory; `norn storage` reports where games are and how long they waited for storage.
 - Live tuning, not yet tried with a real game: watches (by default) or, with `norn tune auto`, tries other CPU layouts
-  while you play and keeps one only when frames are clearly steadier (docs/TUNING.md).
+  while you play and keeps one only when frames are clearly steadier (docs/TUNING.md). Going back to an older version:
+  its root helper and switch service refuse a switches file holding `TUNE=` as a whole, so remove that line from
+  `/var/lib/norn/UID.switches` first.
 
 ## 0.2.0 - 2026-12-21
 

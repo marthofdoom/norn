@@ -1,7 +1,7 @@
-"""The live tuner: does a game get steadier frames with another CPU layout? It learns that per game from the frame times
-of norn-run's log and from what the game's threads do, all read from outside (/proc, sysfs, cgroup files): nothing is
-ever loaded into, attached to or read from the game's memory. It runs inside norn-watch; only root/norn applies a
-layout, on request, to the game's own cgroup. See docs/TUNING.md for the method and its maths."""
+"""The live tuner: does a game get steadier frames with another CPU layout? It learns that (per game build, Proton and CPU) from the time of
+every frame (whatever feeds Tuner.frames) and from what the game's threads do, all read from outside (/proc, sysfs, cgroup files): nothing is
+ever loaded into, attached to or read from the game's memory (one variable, WINE_CPU_TOPOLOGY, is looked for in its
+processes' environment). It runs inside norn-watch; only root/norn applies a layout, on request, to the game's own cgroup. See docs/TUNING.md for the method and its maths."""
 # norn-managed-file
 import collections
 import json
@@ -29,14 +29,18 @@ BLOCK = 30                      # one arm of a pair, seconds
 DISCARD = 8                     # not measured after a switch: the root helper's tick (5 s) and the game settling
 PAIR_EVERY = 180                # a pair starts at most this often, so the candidate runs for a sixth of the play time
 PAIRS_SESSION = 6               # so a decision takes at least 3 sessions
-PAIRS = 18                      # valid pairs before a candidate is judged: fixed in advance, no peeking
+ATTEMPTS_SESSION = 10           # pairs started in a session, the thrown away ones too
+CAPPED_SESSION = 2              # pairs at a frame limit that end a session's trials
+PAIRS, PAIRS_MAX = 18, 36       # the two looks at a candidate, fixed in advance: no other peeking
 OBSERVE_WINDOWS = 3             # default windows before candidates are chosen
 NO_FRAMES = 10                  # seconds without a frame: nothing is requested
 MIN_FRAMES, MIN_COVERAGE = 300, 0.9     # a block: this many frames filling this part of its time (no loading or pause)
 MAX_FPS_CHANGE, MAX_LOAD_CHANGE = 1.35, 1.6     # between the two blocks of a pair, either way: the scene changed
 BAD_FPS, STRIKES = 0.75, 3      # candidate this much slower than its default block: a strike; this many end it
 ABORT_FPS = 0.6                 # and this much slower ends the block at once
-ALPHA = 0.02 / 9                # 2 % over all, shared by at most 3 candidates x 3 measures (Bonferroni)
+ALPHA = 0.02                    # over all: shared by the candidates chosen x 3 measures x 2 looks (Bonferroni)
+MIN_GAIN = 1.02                 # at the first look, a median gain under this ends the candidate
+WORST = -1e9                    # the difference of a trial cut short: below any measured one
 MIN_LOW1, MIN_JITTER = 1.05, 1.10       # smallest median improvement that counts
 MIN_STUTTER_DROP = 0.30
 MAX_FPS_LOSS = 0.98
@@ -48,6 +52,15 @@ NOTES = 20
 
 def log(msg):
     print(time.strftime("%H:%M:%S ") + "tune: " + msg, flush=True)
+
+
+_logged = set()
+
+
+def log_once(msg):
+    if msg not in _logged:
+        _logged.add(msg)
+        log(msg)
 
 
 def read(path):
@@ -81,13 +94,56 @@ def record_path(key, d=None):
     return os.path.join(d or state_dir(), key + ".json")
 
 
-def load_record(key, d=None):
+def _number(v, low=0.0):
+    return type(v) in (int, float) and low <= v < 1e12
+
+
+def _pair(p):
+    if not isinstance(p, dict) or type(p.get("s")) not in (int, float):          # the session: nanoseconds
+        return False
+    if p.get("abort"):
+        return True
+    return all(isinstance(p.get(a), dict) and all(_number(p[a].get(k), 1e-9) for k in ("fps", "low1", "jitter"))
+               and _number(p[a].get("stutters")) and _number(p[a].get("load")) for a in ("d", "c"))
+
+
+def _candidate(c):
+    return (isinstance(c, dict) and c.get("layout") in LAYOUTS and isinstance(c.get("reason"), str)
+            and c.get("status") in ("pending", "dropped", "rejected", "kept") and _number(c.get("strikes"))
+            and c.get("of") in (0, 1, 2, 3) and isinstance(c.get("cpus"), list) and all(_number(x) for x in c["cpus"])
+            and isinstance(c.get("pairs"), list) and all(_pair(p) for p in c["pairs"]))
+
+
+THREAD_KEYS = ("threads", "busy", "busy_p90", "used", "busiest_share", "main_share", "shared", "moved", "other", "mhz")
+
+
+def valid_record(r):
+    """Whether this is a record as save_record writes it: a file that is damaged or edited is not used."""
     try:
-        with open(record_path(key, d), encoding="utf-8") as f:
+        if r["v"] != 1 or not all(isinstance(r[k], str) for k in ("key", "appid", "name")):
+            return False
+        t, c, notes = r.get("threads"), r.get("candidates"), r.get("notes", [])
+        return (isinstance(r["context"], dict) and _number(r.get("capped", 0))
+                and (t is None or (isinstance(t.get("busiest"), str) and all(_number(t.get(k)) for k in THREAD_KEYS)))
+                and (c is None or (isinstance(c, list) and len(c) <= len(LAYOUTS) and all(map(_candidate, c))))
+                and isinstance(notes, list) and all(len(n) == 2 and isinstance(n[1], str) for n in notes))
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def load_record(key, d=None):
+    path = record_path(key, d)
+    try:
+        with open(path, encoding="utf-8") as f:
             r = json.load(f)
-        return r if isinstance(r, dict) and r.get("v") == 1 else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError):
+        r = None
+    if valid_record(r):
+        return r
+    log_once("%s is unreadable or damaged; it is not used" % path)
+    return None
 
 
 def save_record(key, record, d=None):
@@ -197,6 +253,9 @@ def choose(threads, online, cores, background):
             why = "the game hardly runs on the cores kept for background work"
         out.append({"layout": name, "cpus": sorted(cpus), "status": "dropped" if why else "pending", "reason": why,
                     "pairs": [], "strikes": 0})
+    n = sum(c["status"] == "pending" for c in out)
+    for c in out:
+        c["of"] = n             # fixed here: what each look's significance level is divided by
     return out
 
 
@@ -250,45 +309,58 @@ def median(v):
     return (v[n // 2] + v[(n - 1) // 2]) / 2 if n else 0.0
 
 
+def differences(pairs):
+    """Per pair and measure (1 % low, pacing, stutters), above zero favouring the candidate. A trial that was cut short
+    because the candidate collapsed is the worst there is in all three."""
+    low = [WORST if p.get("abort") else math.log(p["c"]["low1"] / p["d"]["low1"]) for p in pairs]
+    jit = [WORST if p.get("abort") else math.log(p["d"]["jitter"] / p["c"]["jitter"]) for p in pairs]
+    stu = [WORST if p.get("abort") else p["d"]["stutters"] - p["c"]["stutters"] for p in pairs]
+    return low, jit, stu
+
+
 def compare(pairs):
     """Numbers about candidate (c) against default (d) over paired blocks; ratios above 1 favour the candidate."""
-    low = [math.log(p["c"]["low1"] / p["d"]["low1"]) for p in pairs]
-    jit = [math.log(p["d"]["jitter"] / p["c"]["jitter"]) for p in pairs]
-    stu = [p["d"]["stutters"] - p["c"]["stutters"] for p in pairs]
+    low, jit, stu = differences(pairs)
     half = sorted(low)
     k = max(int(len(low) / 2 - math.sqrt(len(low))), 0)         # about a 95 % interval of the median
-    return {"pairs": len(pairs), "low1": math.exp(median(low)), "jitter": math.exp(median(jit)),
+    whole = [p for p in pairs if not p.get("abort")]
+    return {"pairs": len(pairs), "aborted": len(pairs) - len(whole),
+            "low1": math.exp(median(low)), "jitter": math.exp(median(jit)),
             "low1_range": [math.exp(half[k]), math.exp(half[-1 - k])] if low else [1.0, 1.0],
-            "fps": median([p["c"]["fps"] / p["d"]["fps"] for p in pairs]) if pairs else 1.0,
-            "stutters_default": sum(p["d"]["stutters"] for p in pairs),
-            "stutters_candidate": sum(p["c"]["stutters"] for p in pairs),
-            "p": [signed_rank_p(low), signed_rank_p(jit), signed_rank_p(stu)],
-            "p_worse": signed_rank_p([-x for x in low])}
+            "fps": median([0.0 if p.get("abort") else p["c"]["fps"] / p["d"]["fps"] for p in pairs]) if pairs else 1.0,
+            "stutters_default": sum(p["d"]["stutters"] for p in whole),
+            "stutters_candidate": sum(p["c"]["stutters"] for p in whole),
+            "p": [signed_rank_p(low), signed_rank_p(jit), signed_rank_p(stu)]}
 
 
-def judge(pairs, strikes=0):
-    """(None while more pairs are needed, "kept" or "rejected"; reason). Kept only at exactly PAIRS pairs, so the
-    test is looked at once; rejecting early is free, since it can never make a false change more likely."""
+def judge(pairs, strikes=0, candidates=1):
+    """(None while more pairs are needed, "kept" or "rejected"; reason). Kept only at exactly PAIRS or PAIRS_MAX pairs,
+    each look with half of the candidate's share of ALPHA; rejecting early is free, since it can never make a false
+    change more likely. candidates: how many were chosen for this game."""
     if strikes >= STRIKES:
         return "rejected", "much slower in %d trials" % strikes
     if len(pairs) < 6:
         return None, ""
-    low = [math.log(p["c"]["low1"] / p["d"]["low1"]) for p in pairs]
+    low = differences(pairs)[0]
     worst = math.exp(median(low))
     if worst < 1 / 1.10 and signed_rank_p([-x for x in low]) < 0.05:
-        return "rejected", "1%% lows clearly worse (%+.0f %%)" % ((worst - 1) * 100)
-    if len(pairs) < PAIRS:
+        return "rejected", "1%% lows clearly worse (%+.0f %%)" % max((worst - 1) * 100, -100)
+    if len(pairs) not in (PAIRS, PAIRS_MAX):
         return None, ""
     s = compare(pairs)
-    better = []
-    if s["low1"] >= MIN_LOW1 and s["p"][0] < ALPHA:
-        better.append("1%% lows %+.0f %%" % ((s["low1"] - 1) * 100))
-    if s["jitter"] >= MIN_JITTER and s["p"][1] < ALPHA:
-        better.append("frame pacing %+.0f %%" % ((s["jitter"] - 1) * 100))
+    alpha = ALPHA / (3 * max(candidates, 1) * 2)
     a, b = s["stutters_default"], s["stutters_candidate"]
-    if b <= (1 - MIN_STUTTER_DROP) * a and a - b >= len(pairs) / 2 and s["p"][2] < ALPHA:
+    fewer = b <= (1 - MIN_STUTTER_DROP) * a and a - b >= len(pairs) / 2
+    better = []
+    if s["low1"] >= MIN_LOW1 and s["p"][0] < alpha:
+        better.append("1%% lows %+.0f %%" % ((s["low1"] - 1) * 100))
+    if s["jitter"] >= MIN_JITTER and s["p"][1] < alpha:
+        better.append("frame pacing %+.0f %%" % ((s["jitter"] - 1) * 100))
+    if fewer and s["p"][2] < alpha:
         better.append("stutters %d instead of %d" % (b, a))
     if not better:
+        if len(pairs) < PAIRS_MAX and (s["low1"] >= MIN_GAIN or s["jitter"] >= MIN_GAIN or fewer):
+            return None, ""             # something may be there: the second look decides
         return "rejected", "no clear improvement"
     if s["fps"] < MAX_FPS_LOSS:
         return "rejected", "average frame rate %+.0f %%" % ((s["fps"] - 1) * 100)
@@ -438,6 +510,11 @@ class Game:
         self.last_pair = None
         self.done = 0               # pairs of this session
         self.failed = 0             # times a layout did not take effect
+        self.attempts = 0           # pairs started this session
+        self.at_limit = 0           # of them, at a frame limit
+        self.unapplied = None       # since when a kept layout has not been in force
+        self.looked = set()         # processes whose environment has been looked at
+        self.own_topology = False   # one of them has WINE_CPU_TOPOLOGY
         self.off = ""               # why nothing is tried for the rest of this session
         self.record = None
         self.group = None
@@ -445,7 +522,8 @@ class Game:
 
 
 class Tuner:
-    """Driven by the watcher's loop: tick() with the running games, frames() for every frame of norn-run's log."""
+    """Driven by the watcher's loop: tick() with the running games, frames() for every frame. frames() is the only way
+    frame times come in, so another source than norn_framelog can feed it."""
 
     def __init__(self, dry=False, now=None, rng=None, proc="/proc", sys_root="/sys", directory=None, request=None,
                  settings=None, sampler=None):
@@ -462,6 +540,8 @@ class Tuner:
         self.state = ""             # what it is doing, in words
 
     def frames(self, key, window, t, dt):
+        """One frame of the game `key`: window names the swapchain or window it was presented to (any hashable), t is
+        the present's time in microseconds of CLOCK_MONOTONIC_RAW, dt the seconds since that window's previous one."""
         if self.game and key == self.game.key:
             self.game.frames.append((t / 1e6, dt, window))
 
@@ -481,7 +561,7 @@ class Tuner:
         except FileNotFoundError:
             pass
         except OSError as e:
-            log("could not write the layout request: %s" % e)
+            log_once("could not write the layout request: %s" % e)
         if layout is None and self.requested is not None:
             self.released = self.now()
         self.requested = layout
@@ -515,7 +595,7 @@ class Tuner:
             g.record["saved"] = True
             save_record(g.record["key"], g.record, self.dir)
         except OSError as e:
-            log("could not save: %s" % e)
+            log_once("could not save: %s" % e)
 
     def note(self, text):
         notes = self.game.record.setdefault("notes", [])
@@ -548,22 +628,27 @@ class Tuner:
         if g.record is None:
             self.open_record(appid, argv, now)
         background = self.background(online)
-        decided = g.record.get("candidates") is not None \
-            and not any(c["status"] == "pending" for c in g.record["candidates"])
-        s = None if decided else self.sampler.sample(pids, cores, background)      # nothing left to learn: no cost
-        if s:
-            g.loads.append((now, s["used"]))
-            if self.requested is None:
-                g.samples.append(s)
-
-        why = g.off or user_choice(appid)
+        why = g.off or user_choice(appid) or self.environment(pids)
+        cands = g.record.get("candidates")
+        # sampled only while there is something left to learn: not without frames, not once all is decided, and in
+        # watch mode not once the candidates are chosen
+        wanted = not why and g.frames and now - g.frames[-1][0] <= NO_FRAMES \
+            and (cands is None or (how == "auto" and any(c["status"] == "pending" for c in cands)))
+        if wanted:
+            s = self.sampler.sample(pids, cores, background)
+            if s:
+                g.loads.append((now, s["used"]))
+                if self.requested is None:
+                    g.samples.append(s)
+        else:
+            self.sampler.at = None          # the next look starts afresh
         if why:
             return self.stop_trial(why)
         if now - g.start < WARMUP:
             return self.stop_trial("watching; nothing is tried in the first %d minutes" % (WARMUP // 60))
         if not g.frames or now - g.frames[-1][0] > NO_FRAMES:
-            return self.stop_trial("no frame times: the game needs norn-run, frame measuring on and a Proton that "
-                                   "reports every frame (an average alone decides nothing)")
+            return self.stop_trial("no frame times: nothing reports every frame of this game (today that takes norn-run, "
+                                   "frame measuring on and a Proton that does; an average alone decides nothing)")
         if "candidates" not in g.record:
             return self.observe(now, pids, online, cores, background)
         if g.record.get("capped"):
@@ -577,14 +662,49 @@ class Tuner:
         if self.requested is None and g.pair is None and now - self.released > DISCARD and self.limited(pids, online):
             return
         if kept:
-            self.request(kept["layout"])
-            self.say("using %s, as decided" % WORDS[kept["layout"]])
-            return
+            return self.keep(now, kept["layout"], online, cores, background)
         if not pending:
             return self.stop_trial("keeping all threads")
         if not group:
             return self.stop_trial("the game has no cgroup of its own that Norn can change")
-        self.trial(now, pending[0], online, cores, background)
+        cand = next((c for c in pending if layout_cpus(c["layout"], online, cores, background)), None)
+        if g.pair:
+            cand = next((c for c in pending if c["layout"] == g.pair["layout"]), None)
+        if cand is None:
+            return self.stop_trial("nothing that could be tried is available now")
+        self.trial(now, cand, online, cores, background)
+
+    def keep(self, now, layout, online, cores, background):
+        """Use a kept layout, and check that it is really in force."""
+        g = self.game
+        cpus = layout_cpus(layout, online, cores, background)
+        if cpus is None or not g.group:
+            return self.stop_trial("%s was kept but is not available now" % WORDS[layout])
+        self.request(layout)
+        if self.applied() == cpus:
+            g.unapplied = None
+        elif g.unapplied is None:
+            g.unapplied = now
+        elif now - g.unapplied > DISCARD:
+            g.off = "the layout did not take effect (is the root part running with tuning on auto?)"
+            return self.stop_trial(g.off)
+        self.say("using %s, as decided" % WORDS[layout])
+
+    def environment(self, pids):
+        """Why the game's environment rules tuning out, or "". Each process is read once and only WINE_CPU_TOPOLOGY is
+        looked for; nothing from it is kept or logged."""
+        g = self.game
+        for pid in pids:
+            if pid in g.looked:
+                continue
+            try:
+                with open("%s/%d/environ" % (self.proc, pid), "rb") as f:
+                    found = any(v.startswith(b"WINE_CPU_TOPOLOGY=") and v[18:] for v in f.read(1 << 20).split(b"\0"))
+            except OSError:
+                continue
+            g.looked.add(pid)
+            g.own_topology = g.own_topology or found
+        return "WINE_CPU_TOPOLOGY is set for the game, by you or by a Proton fix" if g.own_topology else ""
 
     def background(self, online):
         """The CPUs the core split keeps background work on right now (none: it is not applied)."""
@@ -658,7 +778,7 @@ class Tuner:
     def stop_trial(self, why):
         """Back to the default; a pair in progress is thrown away."""
         g = self.game
-        g.block = g.pair = None
+        g.block = g.pair = g.unapplied = None
         self.request(None)
         self.say(why)
 
@@ -677,13 +797,15 @@ class Tuner:
         if cpus is None:
             return self.stop_trial("%s is not available now" % WORDS[cand["layout"]])
         if g.pair is None:
-            if g.done >= PAIRS_SESSION or (g.last_pair is not None and now - g.last_pair < PAIR_EVERY):
+            if g.done >= PAIRS_SESSION or g.attempts >= ATTEMPTS_SESSION or g.at_limit >= CAPPED_SESSION \
+                    or (g.last_pair is not None and now - g.last_pair < PAIR_EVERY):
                 self.request(None)
                 return
             order = ["d", "c"]
             self.rng.shuffle(order)
             g.pair = {"order": order, "m": {}, "layout": cand["layout"]}
             g.last_pair = now
+            g.attempts += 1
             self.say("trying %s" % WORDS[cand["layout"]])
             return self.begin(now, order[0], cand)
         if g.pair["layout"] != cand["layout"]:
@@ -702,7 +824,8 @@ class Tuner:
             return self.request(cand["layout"] if b["arm"] == "c" else None)
         if abort:
             cand["strikes"] += 1
-            self.finish_pair(cand, valid=False)
+            # only the candidate is ever cut short, so leaving the pair out would favour it: it counts, as the worst
+            self.finish_pair(cand, valid=True, abort=True)
             return
         g.pair["m"][b["arm"]] = None if b["bad"] else self.measure(b["start"] + DISCARD, now)
         if b["bad"]:
@@ -719,19 +842,20 @@ class Tuner:
         valid = bool(m["d"] and m["c"] and pair_ok(m["d"], m["c"]))
         if valid and all(cap_of([m[a]] * OBSERVE_WINDOWS) for a in ("d", "c")):
             valid = False               # both at a frame limit without a hitch: nothing to tell apart
+            g.at_limit += 1
             self.say("limited to %d fps at the moment" % cap_of([m["d"]] * OBSERVE_WINDOWS))
         self.finish_pair(cand, valid)
 
-    def finish_pair(self, cand, valid):
+    def finish_pair(self, cand, valid, abort=False):
         g = self.game
         if valid:
             keep = ("fps", "low1", "jitter", "stutters", "load")
-            cand["pairs"].append(dict({a: {k: round(g.pair["m"][a][k], 4) for k in keep} for a in ("d", "c")},
-                                      s=g.session))
+            row = {"abort": 1} if abort else {a: {k: round(g.pair["m"][a][k], 4) for k in keep} for a in ("d", "c")}
+            cand["pairs"].append(dict(row, s=g.session))
             g.done += 1
         g.block = g.pair = None
         self.request(None)
-        verdict, why = judge(cand["pairs"], cand["strikes"])
+        verdict, why = judge(cand["pairs"], cand["strikes"], cand["of"])
         if verdict:
             cand["status"], cand["reason"] = verdict, why
             self.note("%s %s: %s" % (WORDS[cand["layout"]], "kept" if verdict == "kept" else "not kept", why))
@@ -743,6 +867,11 @@ class Tuner:
 
 
 # ---- in words ----------------------------------------------------------------------------------------
+
+def needed(n):
+    """The pairs of the next look (of the last one, for a candidate already decided)."""
+    return PAIRS if n <= PAIRS else PAIRS_MAX
+
 
 def verdict(r):
     """(short result, the layout in use)."""
@@ -756,7 +885,8 @@ def verdict(r):
             return "kept %s (%s)" % (WORDS[c["layout"]], c["reason"]), c["layout"]
     pending = [c for c in cands if c["status"] == "pending"]
     if pending:
-        return "testing %s (%d of %d pairs)" % (WORDS[pending[0]["layout"]], len(pending[0]["pairs"]), PAIRS), "default"
+        n = len(pending[0]["pairs"])
+        return "testing %s (%d of %d pairs)" % (WORDS[pending[0]["layout"]], n, needed(n + 1)), "default"
     return "keeps all threads: nothing was clearly better", "default"
 
 
@@ -766,7 +896,8 @@ def details(r, cores=None):
     cands = []
     for c in r.get("candidates") or []:
         cands.append({"layout": c["layout"], "words": WORDS[c["layout"]], "status": c["status"], "reason": c["reason"],
-                      "cpus": c["cpus"], "pairs": len(c["pairs"]), "pairs_needed": PAIRS,
+                      "cpus": c["cpus"], "pairs": len(c["pairs"]),
+                      "pairs_needed": needed(len(c["pairs"]) + (c["status"] == "pending")),
                       "sessions": len({p["s"] for p in c["pairs"]}),
                       "result": compare(c["pairs"]) if c["pairs"] else None})
     kept = next((c for c in cands if c["status"] == "kept"), None)
@@ -795,9 +926,11 @@ def report(d):
         if s:
             out.append("  %d of %d pairs in %d sessions: 1%% lows %+.0f %% (likely %+.0f to %+.0f), frame pacing "
                        "%+.0f %%, stutters %d against %d, average %+.0f %%." %
-                       (s["pairs"], PAIRS, c["sessions"], (s["low1"] - 1) * 100, (s["low1_range"][0] - 1) * 100,
+                       (s["pairs"], c["pairs_needed"], c["sessions"], (s["low1"] - 1) * 100, (s["low1_range"][0] - 1) * 100,
                         (s["low1_range"][1] - 1) * 100, (s["jitter"] - 1) * 100, s["stutters_candidate"],
                         s["stutters_default"], (s["fps"] - 1) * 100))
+            if s["aborted"]:
+                out.append("  %d of them were cut short, the layout being far slower, and count as the worst." % s["aborted"])
     if d["next_launch"]:
         out.append("For the next start, so that the game also sizes its thread pools for it: norn game %s --cores %s "
                    "(this ends live tuning for the game)." % (d["appid"], d["next_launch"]))

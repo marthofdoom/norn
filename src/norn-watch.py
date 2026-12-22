@@ -397,6 +397,10 @@ class Watcher:
                 self.move(name, batch)
 
     def shutdown(self):
+        try:
+            self.tune.shutdown()        # first: the layout request must go, whatever fails after it
+        except Exception as e:
+            log("tune error: %r" % (e,))
         for known, what in ((self.comp_known, "companion"), (self.game_known, "game")):
             for k, ours in list(known.items()):
                 if ours:
@@ -405,7 +409,6 @@ class Watcher:
         self.cache.shutdown()
         self.sdcache.shutdown()
         self.storage.shutdown()
-        self.tune.shutdown()            # first away with the layout request
         self.frames.shutdown()
 
 

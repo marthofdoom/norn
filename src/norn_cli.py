@@ -300,10 +300,14 @@ def cmd_tune(a):
         return OK
     games = [{"appid": d["appid"], "name": d["name"], "verdict": d["verdict"], "layout": d["layout"]}
              for d in (norn_tune.details(r) for r in norn_tune.records())]
+    try:
+        helper = norn_switches.Client().status().get("tune", {}).get("mode") or None
+    except norn_switches.ControlError:
+        helper = None
     if a.json:
-        dump({"mode": norn_tune.mode(), "games": games})
+        dump({"mode": norn_tune.mode(), "helper_mode": helper, "games": games})
         return OK
-    print("Live tuning: %s" % norn_tune.mode())
+    print("Live tuning: %s (the root helper uses: %s)" % (norn_tune.mode(), helper or "not known"))
     for g in games:
         print("%-12s %s: %s" % (g["appid"], g["name"], g["verdict"]))
     if not games:

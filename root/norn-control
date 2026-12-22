@@ -248,7 +248,9 @@ def build_status(uid):
                "pending": bool(p) and stored != p.get("switch")}
     scopes = st.get("scopes") if helper == "ok" and isinstance(st.get("scopes"), dict) else {}
     layout = st.get("layout") if st else None
+    tune = st.get("tune") if helper == "ok" and isinstance(st.get("tune"), dict) else {}
     return {"layout": layout if layout in ("slice", "scopes") else "", "protect": protect,
+            "tune": {"mode": tune["mode"] if tune.get("mode") in TUNE_MODES else ""},
             "scopes": {k: scopes[k] for k in SCOPE_KEYS if type(scopes.get(k)) is int and 0 <= scopes[k] < 1 << 40},
             "uid": uid, "helper": helper, "conf": str(st.get("conf", ""))[:200] if st else "",
             "game_active": bool(st.get("game_active")) if st else False, "switches_error": sw_err, "features": feats,

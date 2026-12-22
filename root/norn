@@ -1165,19 +1165,40 @@ def tune_enable(group):
 
 
 def tune_unset(keep=None):
-    """Put back the cpuset.cpus of every group given a layout, except keep."""
+    """Put back the cpuset.cpus of every group given a layout, except keep. A record goes only when the original value
+    is really back, the group is gone, or the file holds a value Norn never wrote."""
     groups = S["tune"].get("cpus", {})
     for f, rec in list(groups.items()):
         if f == keep:
             continue
         cur = rd(f)
+        if cur is None and os.path.lexists(f):
+            log_once("could not read %s; will retry" % f)
+            continue
         if cur is not None and parse_cpulist(cur) == parse_cpulist(rec.get("wrote")):
             if not reset_cpuset(f, rec.get("orig", "")):
                 log_once("could not restore %s; will retry" % f)
                 continue
-        del groups[f]                   # gone, or changed by someone else since
+        del groups[f]
+        done = S["tune"].setdefault("done", [])
+        if f not in done:
+            done.append(f)              # ours, and restored: see tune_pinned
         save_state()
         log("tuning: %s back to the default" % f)
+
+
+def tune_pinned(parent):
+    """Whether a group below has CPUs of its own set by someone else (AllowedCPUs on a system service, say): turning
+    the controller off at parent would lose that."""
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return False
+    for n in names:
+        f = "%s/%s/cpuset.cpus" % (parent, n)
+        if isdir_nolink(parent + "/" + n) and f not in S["tune"].get("done", []) and rd(f):
+            return True
+    return False
 
 
 def tune_restore():
@@ -1188,7 +1209,7 @@ def tune_restore():
         return                          # a write failed: the controller stays until it works
     for p in reversed(S["tune"].get("ctl", [])):
         # the core split's own groups hang off the top levels: left on while it is applied
-        if p.startswith(CG) and not (S["cpuset"] and p in [CG] + PARENTS):
+        if p.startswith(CG) and not (S["cpuset"] and p in [CG] + PARENTS) and not tune_pinned(p):
             put(p + "/cgroup.subtree_control", "-cpuset")
     S["tune"] = {}
     save_state()
@@ -1210,19 +1231,23 @@ def tune_tick(conf):
     if cur is None:
         log_once("tuning: %s has no cpuset.cpus (the controller cannot be enabled there)" % group)
         return
-    want = fmt_cpulist(cpus)
+    have, want = parse_cpulist(cur), fmt_cpulist(cpus)
     groups = S["tune"].setdefault("cpus", {})
     rec = groups.get(f)
-    if rec and parse_cpulist(cur) not in (parse_cpulist(rec["wrote"]), parse_cpulist(rec["orig"])):
-        return                          # someone else set it since: leave it alone
-    if parse_cpulist(cur) != cpus:
-        orig = rec["orig"] if rec else cur
-        groups[f] = {"orig": orig, "wrote": want}   # recorded before the write
-        if not save_state() or not write_cpuset(f, want):
-            del groups[f]
-            save_state()
-            return
+    if rec and have != parse_cpulist(rec["orig"]):
+        if have == parse_cpulist(rec["wrote"]) and have != cpus:
+            tune_unset()                # another layout: the original first, the new one at the next pass
+        return                          # in force already, or someone else set it since
+    if not rec and cur and f not in S["tune"].get("done", []):
+        log_once("tuning: %s already has CPUs of its own; left alone" % group)
+        return
+    orig = rec["orig"] if rec else cur
+    groups[f] = {"orig": orig, "wrote": want}       # recorded before the write
+    if save_state() and write_cpuset(f, want):
         log("tuning: %s -> %s (%s)" % (f, want, req[0]))
+    elif parse_cpulist(rd(f)) == parse_cpulist(orig):
+        del groups[f]                   # nothing of ours is there
+        save_state()
 
 
 # ---- restore (the one path for game end, TERM, --reset and start) -----------------------------------
@@ -1653,6 +1678,7 @@ def build_status(conf, active):
             f.update(applied=False, reason="all protection is off")
     out = {"version": 1, "uid": int(GAMER_UID), "pid": os.getpid(), "game_active": active,
            "conf": raw["off"] or "ok", "features": feats, "layout": R["layout"] or "",
+           "tune": {"mode": conf["tune"] if protect and R["layout"] else "off"},
            "protect": {"on": protect, "switch": seen("PROTECT")}}
     if R["scopes"] is not None:
         out["scopes"] = R["scopes"]

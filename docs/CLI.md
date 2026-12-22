@@ -42,7 +42,7 @@ On the Steam Deck `core_split`, `cache_split`, `pause` and `ram_cache` are not a
 `protected_mib` (number or null), `game_scopes`,
 `companion_scopes`. Exit 3 when `helper` is not `ok`; the object is still printed.
 
-`tune status`: `mode`, `games` (`[{appid, name, verdict, layout}]`). `tune show`: `appid`, `name`, `verdict`, `layout`,
+`tune status`: `mode`, `helper_mode` (what the root helper acts on, or null), `games` (`[{appid, name, verdict, layout}]`). `tune show`: `appid`, `name`, `verdict`, `layout`,
 `context` (`{game, proton, cpu}`), `threads`, `capped_fps`, `candidates` (`[{layout, words, status, reason, cpus, pairs,
 pairs_needed, sessions, result}]`), `next_launch`, `notes`.
 
