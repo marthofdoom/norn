@@ -15,6 +15,7 @@ import norn_sd  # noqa: E402
 
 CAP = 1 << 30           # the most that is preloaded for one session
 SPARE_SHARE = 4         # and never more than this part of the available memory
+CHECK_S = 1.0           # how often a scan looks at the pressure
 SCOPE_RE = re.compile(r"/app\.slice/norn-cache-[0-9]+\.scope$")
 
 
@@ -32,6 +33,7 @@ class Sys(norn_cache.Sys):
     def __init__(self, reaper=None):
         super().__init__()
         self.scope = scope_of(reaper)
+        self.pressure_dir = os.environ.get("NORN_PRESSURE_DIR") or self.pressure_dir      # test hook
 
     def in_slice(self):                     # "where the preload may run": our own scope, once the watcher made it
         if os.environ.get("NORN_CACHE_ASSUME_SLICE"):
@@ -59,6 +61,33 @@ class Sys(norn_cache.Sys):
 
 
 class Session(norn_cache.Session):
+    checked = 0.0
+
+    def tick(self):
+        """Called inside every scan: hold it while memory or storage is under pressure, give the session up if that
+        lasts. A card is slow and the Deck's memory small."""
+        super().tick()
+        if self.sys.now() - self.checked < CHECK_S:
+            return
+        since = None
+        while True:
+            self.checked = self.sys.now()
+            why = norn_cache.pressure_reason(self.sys)
+            if not why:
+                return
+            if since is None:
+                since = self.sys.now()
+                self.log("%s: scan paused (%s)" % (self.name, why))
+            if self.sys.now() - since >= norn_cache.PAUSE_GIVE_UP_S:
+                self.log("%s: scan given up (%s)" % (self.name, why))
+                raise norn_cache.Stop()
+            self.pump(2)
+            super().tick()          # a stop, and the final scan's time limit, still count
+
+    def first_scan(self):
+        """No rescan of the whole game three minutes in, while it is being played from the card: the session is learned
+        from the first and the final scan alone."""
+
     def budget(self):
         """Only spare memory: at most CAP, at most a quarter of what is available now."""
         available, _total = self.sys.mem_available()

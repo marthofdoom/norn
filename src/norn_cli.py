@@ -88,7 +88,7 @@ def collect_status():
         error = e
     helper = st["helper"] if st else {"missing": "not installed", "refused": "not set up"}.get(error.kind, "unavailable")
     watcher = gp.systemctl_active(True, gp.WATCH_UNIT)
-    layout = (st.get("layout") if st else "") or gp.conf_layout() or "unknown"
+    layout = (st.get("layout") if helper == "ok" else "") or gp.conf_layout() or "unknown"
     feats = {}
     for name in ROOT_SWITCHES:
         v = norn_switches.view(name, st, error)
@@ -206,10 +206,45 @@ def root_switch(name, on):
         raise Failure(e.text, UNAVAILABLE if e.kind in ("missing", "refused") else FAILED)
 
 
+def in_force(name, on):
+    """One line saying what the root helper really does about a switch that was just stored, or why it does not."""
+    client = norn_switches.Client()
+    end = time.monotonic() + settle_seconds()
+    try:
+        while True:
+            st = client.status()
+            f = st["protect"] if name == "protect" else st["features"][name]
+            if st["helper"] != "ok" or not f["pending"] or time.monotonic() >= end:
+                break
+            time.sleep(0.5)
+    except (norn_switches.ControlError, KeyError) as e:
+        return "Not confirmed: %s" % (getattr(e, "text", "") or "unreadable status")
+    if st["helper"] != "ok":
+        return "Not in force: the root helper is %s." % st["helper"]
+    if f["pending"]:
+        return "The root helper has not picked it up yet; check with: norn status"
+    if on and (st["conf"] not in ("", "ok") or not st["layout"]):
+        return "Not in force: %s" % (st["conf"] if st["conf"] not in ("", "ok") else st["features"]["pause"]["reason"])
+    if name == "protect":
+        return "In force: protection is %s." % ("on" if f["on"] else "off")
+    if not on:
+        return "Not in force yet: still being undone." if f["applied"] else "In force: %s is off." % name
+    return "In force: active now." if f["applied"] else "Not in force now: %s." % f["reason"]
+
+
+def settle_seconds():
+    """How long to wait for the root helper to act on a stored switch (it looks every 5 seconds)."""
+    try:
+        return float(os.environ.get("NORN_SETTLE", "7"))
+    except ValueError:
+        return 7.0
+
+
 def cmd_on_off(a):
-    root_switch("protect", a.command == "on")
-    print("Protection is %s." % a.command + (" What was changed is put back within a few seconds."
-                                            if a.command == "off" else ""))
+    on = a.command == "on"
+    root_switch("protect", on)
+    print("Stored: protection is %s." % a.command)
+    print(in_force("protect", on))
     return OK
 
 
@@ -221,7 +256,10 @@ def cmd_set(a):
         raise Failure("%s is %s" % (name, gp.NOT_ON_DECK))
     if name in ROOT_SWITCHES:
         root_switch(name, on)
-    elif name == "ram_cache":
+        print("Stored: %s is %s." % (name, a.value))
+        print(in_force(name, on))
+        return OK
+    if name == "ram_cache":
         st = norn_cache.load_settings()
         norn_cache.save_settings(dict(st, enabled=on))
     else:
@@ -458,8 +496,8 @@ def doctor_rows():
     status, _code = collect_status()
     row = norn_health.row
     rows = [row("layout", "Layout", norn_health.INFO, status["layout"]),
-            row("protection", "Protection", norn_health.INFO if status["protection"] == "on" else norn_health.ATTENTION,
-                "Master switch: %s." % status["protection"], "" if status["protection"] == "on" else "Run: norn on"),
+            row("protection", "Protection", norn_health.ATTENTION if status["protection"] == "off" else norn_health.INFO,
+                "Master switch: %s." % status["protection"], "Run: norn on" if status["protection"] == "off" else ""),
             row("helper", "Root helper", norn_health.OK if status["helper"] == "ok" else norn_health.ATTENTION,
                 "%s. %s" % (status["helper"], status["error"]))]
     return rows + card_rows() + norn_health.Health().collect()
@@ -563,8 +601,16 @@ def card_rows():
 
 # ---- main ----------------------------------------------------------------------------------------
 
+class Parser(argparse.ArgumentParser):
+    """Never coloured (Python 3.14 colours help and usage by default); subparsers are of the same class."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.color = False
+
+
 def parser():
-    ap = argparse.ArgumentParser(prog="norn", description="Norn from a terminal.")
+    ap = Parser(prog="norn", description="Norn from a terminal.")
     ap.add_argument("--version", action="version", version="norn " + VERSION)
     sub = ap.add_subparsers(dest="command", metavar="COMMAND")
 

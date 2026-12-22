@@ -279,6 +279,73 @@ class SliceMode(ScopeBase):
         self.assert_untouched(g)
 
 
+class ForcedLayout(ScopeBase):
+    """The Deck's unit states the layout: without a usable settings file that says the same, nothing is written."""
+
+    def sentinels(self):
+        for p in self.parents:
+            write(p + "/memory.low", "123")
+            write(p + "/cpu.weight", "900")
+
+    def assert_nothing(self, *scopes):
+        for p in self.parents:
+            self.assertEqual((self.low(p), read(p + "/cpu.weight")), ("123", "900"), p)
+            self.assertNotIn("dmem", read(p + "/cgroup.subtree_control") if os.path.exists(p + "/cgroup.subtree_control") else "")
+        for f in self.dmem:
+            self.assertEqual(read(f), "keep", f)
+        for d in scopes:
+            self.assertEqual((self.low(d), read(d + "/cpu.weight")), ("0", "100"), d)
+        self.assertFalse(os.path.exists(self.usercg + "/gaming.slice"))
+
+    def deck(self, *args):
+        r = self.run_helper(*args, NORN_LAYOUT="scopes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("error", r.stdout)
+
+    def test_a_missing_refused_or_other_file_at_start_applies_nothing(self):
+        g = self.scope(GAME)
+        self.sentinels()
+        os.unlink(self.conf)
+        self.deck()
+        self.assert_nothing(g)
+        self.assertEqual(self.status()["layout"], "")
+        for text, mode in ((SCOPES, 0o664), ("LAYOUT=slice\nCORE_SPLIT=on\n", 0o644), ("CORE_SPLIT=on\n", 0o644),
+                           ("LAYOUT=x\n", 0o644)):
+            self.write_conf(text, mode)
+            self.deck()
+            self.assert_nothing(g)
+            self.deck("--reset", UID)
+            self.assert_nothing(g)
+
+    def test_reset_after_a_clean_stop_and_a_removed_file_writes_nothing(self):
+        g = self.scope(GAME)
+        pr = self.start(NORN_LAYOUT="scopes")
+        self.assertTrue(wait_for(lambda: self.low(g) == "max"))
+        self.stop(pr)
+        self.assertEqual(self.low(g), "0")
+        os.unlink(self.conf)
+        self.sentinels()
+        self.deck("--reset", UID)
+        self.assert_nothing(g)
+
+    def test_the_file_vanishing_while_running_puts_back_and_applies_nothing(self):
+        g = self.scope(GAME)
+        pr = self.start(NORN_LAYOUT="scopes")
+        self.assertTrue(wait_for(lambda: self.low(g) == "max"))
+        os.unlink(self.conf)
+        self.assertTrue(wait_for(lambda: self.low(g) == "0"))
+        out = self.stop(pr)
+        self.assertNotIn("error", out)
+        for f in self.dmem:
+            self.assertEqual(read(f), "keep", f)
+        self.assertFalse(os.path.exists(self.usercg + "/gaming.slice"))
+
+    def test_the_units_state_the_layout(self):
+        for name in ("norn@.service", "norn-watch.service"):
+            with open(os.path.join(_path.ROOT, "deck", name)) as f:
+                self.assertIn("\n[Service]\n", f.read().split("Environment=NORN_LAYOUT=scopes")[0])
+
+
 class UserSide(unittest.TestCase):
     PREFIX = "/user.slice/user-1000.slice/user@1000.service/"
 
@@ -369,6 +436,43 @@ class Watcher(unittest.TestCase):
         self.add(11, "ModOrganizer.exe", ppid=10, cg="app.slice/" + GAME)
         self.w.tick()
         self.assertFalse(os.path.exists(self.sig))
+
+    def test_a_forced_layout_without_a_usable_file_does_nothing(self):
+        conf = self.tmp.name + "/norn.conf"
+        gp.conf_layout = self.saved[4]              # the real reader
+        keys = ("NORN_CONF", "NORN_CONF_OWNER", "NORN_LAYOUT", "NORN_SWITCH_DIR")
+        old = {k: os.environ.get(k) for k in keys}
+        os.environ.update(NORN_CONF=conf, NORN_CONF_OWNER=str(os.getuid()), NORN_LAYOUT="scopes",
+                          NORN_SWITCH_DIR=self.tmp.name)
+        calls = []
+        self.w.cache.update = lambda procs, games: calls.append("ram")
+        self.w.sdcache.update = lambda procs, games: calls.append("sd")
+        self.reaper("app.slice/" + GAME)
+        self.add(11, "game", ppid=10, cg="app.slice/" + GAME)
+        self.add(30, "tool", cg="app.slice/app-thing-1.scope")
+
+        def put(text, mode):
+            if os.path.lexists(conf):
+                os.unlink(conf)
+            if text is not None:
+                write(conf, text)
+                os.chmod(conf, mode)
+
+        def look():
+            del calls[:], self.moved[:]
+            self.w.tick()
+            return os.path.exists(self.sig), bool(self.moved), calls
+        try:
+            for text, mode in ((None, 0), (SCOPES + "SD_PRELOAD=on\n", 0o664), ("LAYOUT=slice\nSD_PRELOAD=on\n", 0o644)):
+                put(text, mode)
+                self.assertEqual(look(), (False, False, []), (text, mode))
+            put(SCOPES + "SD_PRELOAD=on\n", 0o644)
+            self.assertEqual(look(), (True, True, ["sd"]))
+            put(None, 0)                                        # vanishes while running
+            self.assertEqual(look(), (False, False, []))
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
 
     def test_sd_preload_runs_only_when_switched_on(self):
         calls = []

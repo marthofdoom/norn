@@ -3,6 +3,8 @@
 Description=Keep games and companion apps registered with GameMode and tell Norn when a game runs
 
 [Service]
+# the layout is stated here: a missing or refused /etc/norn.conf then applies nothing
+Environment=NORN_LAYOUT=scopes
 ExecStart=/var/lib/norn-app/norn-watch.py
 Restart=on-failure
 RestartSec=5

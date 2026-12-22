@@ -180,6 +180,36 @@ class Helper(CardBase):
         self.once()
         self.assertEqual((self.ra(), self.bdi("max_bytes")), ("4096", str(16 << 20)))
 
+    def rows(self):
+        return json.loads(read(self.tmp.name + "/state/%s.status" % UID))["features"]
+
+    def test_a_refused_write_limit_is_not_reported_as_applied_and_is_logged_once(self):
+        os.chmod(self.sys + "/class/bdi/179:0/max_bytes", 0o444)             # as EINVAL above the dirty threshold
+        os.chmod(self.sys + "/block/mmcblk0/queue/read_ahead_kb", 0o444)
+        pr = self.start()
+        self.assertTrue(wait_for(lambda: os.path.exists(self.tmp.name + "/state/%s.status" % UID)))
+        time.sleep(0.5)
+        for name in ("sd_readahead", "sd_write_limit"):
+            f = self.rows()[name]
+            self.assertEqual((f["applied"], f["supported"], f["reason"]), (False, True, "the kernel refused it"), name)
+        out = self.stop(pr)
+        self.assertEqual(out.count("refused the write limit"), 1, out)
+        self.assertEqual(out.count("refused the read-ahead"), 1, out)
+        self.assertNotIn("at most 64 MiB", out)
+
+    def test_applied_follows_what_the_card_holds(self):
+        self.once()
+        self.assertTrue(self.rows()["sd_write_limit"]["applied"] and self.rows()["sd_readahead"]["applied"])
+
+    def test_the_write_limit_is_logged_once_however_often_it_is_rewritten(self):
+        pr = self.start()
+        self.assertTrue(wait_for(self.applied))
+        for _ in range(3):
+            write(self.sys + "/class/bdi/179:0/max_bytes", "4000000000\n")
+            self.assertTrue(wait_for(self.applied))
+        out = self.stop(pr)
+        self.assertEqual(out.count("at most 64 MiB"), 1, out)
+
     def test_status_without_a_card(self):
         self.pull()
         self.once()
@@ -325,6 +355,54 @@ class Preload(ScopeBase):
                 os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
 
 
+class Scans(unittest.TestCase):
+    """The card session's scans look at the pressure, and it takes no scan three minutes in."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        os.makedirs(t + "/g")
+        write(t + "/g/a", "x")
+        self.psi(0)
+        sysobj = norn_sdcache.Sys()
+        sysobj.pressure_dir = t + "/psi"
+        self.events, self.lines = [], []
+        io = type("Io", (), {"poll": lambda _s, timeout: self.events.pop(0)() if self.events else []})()
+        self.sess = norn_sdcache.Session("steam-1", "x", [t + "/g"], io, sysobj=sysobj, cdir=t + "/c",
+                                         log_fn=self.lines.append)
+        self.old = norn_cache.PAUSE_GIVE_UP_S
+
+    def tearDown(self):
+        norn_cache.PAUSE_GIVE_UP_S = self.old
+        self.tmp.cleanup()
+
+    def psi(self, memory):
+        write(self.tmp.name + "/psi/memory", "some avg10=%d.00 total=0\nfull avg10=0.00 total=0\n" % memory)
+
+    def test_pressure_that_lasts_gives_the_first_scan_up(self):
+        self.psi(50)
+        norn_cache.PAUSE_GIVE_UP_S = 0
+        with self.assertRaises(norn_cache.Stop):
+            self.sess.begin()
+        self.assertIn("scan given up (memory pressure 50%)", self.lines[-1])
+
+    def test_the_scan_waits_for_the_pressure_to_pass(self):
+        self.psi(50)
+        self.events = [lambda: [], lambda: self.psi(0) or []]
+        self.sess.begin()
+        self.assertTrue(any("scan paused" in l for l in self.lines), self.lines)
+        self.assertTrue(any("first scan done" in l for l in self.lines), self.lines)
+
+    def test_no_rescan_while_playing(self):
+        saved, calls = norn_cache.snapshot, []
+        norn_cache.snapshot = lambda *a, **k: calls.append(1)
+        try:
+            self.sess.first_scan()
+        finally:
+            norn_cache.snapshot = saved
+        self.assertEqual((calls, self.sess.first_done), ([], False))
+
+
 class CardChild(test_cache.RealChild):
     """test_cache's real child tests again, through norn_sdcache with the Steam library on a (fake) card."""
 
@@ -333,7 +411,8 @@ class CardChild(test_cache.RealChild):
         t = self.tmp.name
         make_card(t + "/sys", "mmcblk0", "179:0")
         write(t + "/mounts", "/dev/mmcblk0p1 %s ext4 rw 0 0\n" % self.home)
-        self.env.update(NORN_SYS=t + "/sys", NORN_MOUNTS=t + "/mounts")
+        self.env.update(NORN_SYS=t + "/sys", NORN_MOUNTS=t + "/mounts", NORN_PRESSURE_DIR=t + "/psi")   # none: this
+        # machine's own load must not decide the test
 
     def start(self):
         spec = json.dumps({"appid": "123"})
