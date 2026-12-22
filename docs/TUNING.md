@@ -2,8 +2,8 @@
 # Live tuning
 
 Does a game get steadier frames with another CPU layout? Norn can find out while you play, per game build, Proton and
-CPU. It has not yet been
-confirmed with a real game.
+CPU. Watching has run with real games; `auto`
+has not yet tried a layout in one.
 
 `norn tune watch|auto|off` (or the Launch page, or `TUNE=` in `/etc/norn.conf`):
 

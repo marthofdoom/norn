@@ -21,7 +21,7 @@
       install.sh), which does the watching; the Flatpak is only the window and the tray icon.
     </p>
     <p>
-      Early version: nothing has been tested with a real game yet.
+      Early version: tried with only a few real games so far.
     </p>
   </description>
   <launchable type="desktop-id">io.github.marthofdoom.norn.desktop</launchable>
@@ -36,7 +36,7 @@
     <release version="0.3.0" date="2026-12-22">
       <description>
         <p>Frame times from Proton's frame-time interface without launch options, and live tuning of the core layout, which
-        only watches unless switched to auto. Not tested with a real game.</p>
+        only watches unless switched to auto. Tried with two real games.</p>
       </description>
     </release>
     <release version="0.2.1" date="2026-12-21">

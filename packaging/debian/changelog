@@ -4,7 +4,8 @@ norn (0.3.0-1) unstable; urgency=medium
   * Live tuning of the core layout from frame times; it only watches unless
     switched to auto.
   * The health check no longer reads the environment of a game's processes.
-  * Not tested with a real game.
+  * Memory protection and frame times tried with two real games; the auto
+    mode of live tuning has not yet tried a layout in one.
 
  -- marthofdoom <42224588+marthofdoom@users.noreply.github.com>  Tue, 22 Dec 2026 04:00:00 +0000
 

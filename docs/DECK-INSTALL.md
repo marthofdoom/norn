@@ -1,6 +1,6 @@
 # The Steam Deck installer
 
-Untested on real hardware: it has only run against a fake SteamOS tree (`tests/test_deck_install.py`).
+Used on one Steam Deck (LCD) so far; otherwise tested against a fake SteamOS tree (`tests/test_deck_install.py`).
 
 `deck/deck-install.sh` installs Norn on SteamOS 3.9 or later (x86_64), for the user who runs it. Run it as that user,
 not with `sudo`; it uses `sudo` for the system files only, after its questions.

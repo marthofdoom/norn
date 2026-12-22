@@ -2,13 +2,13 @@
 
 ## 0.3.0 - 2026-12-22
 
-- Live tuning, not yet tried with a real game: watches (by default) or, with `norn tune auto`, tries other CPU layouts
+- Live tuning, whose `auto` mode has not yet tried a layout in a real game: watches (by default) or, with `norn tune auto`, tries other CPU layouts
   while you play and keeps one only when frames are clearly steadier (docs/TUNING.md). Going back to an older version:
   its root helper and switch service refuse a switches file holding `TUNE=` as a whole, so remove that line from
   `/var/lib/norn/UID.switches` first.
 - The health check no longer reads the environment of the game's own processes, only that of Proton's start script.
 - Frame times from Proton's frame-time interface: with `frame_times` on, a game on a Proton that has it is measured
-  without a launch option, and `norn-run` adds no `WINEDEBUG` options for it. Not yet tested with a real game.
+  without a launch option, and `norn-run` adds no `WINEDEBUG` options for it. Tried with GTA V Enhanced on a Steam Deck and Starfield on a desktop.
 - `norn status` and `norn games` show the running game's average frame rate and lows, or say why there are none.
 - `norn doctor`: `kscreen-doctor` is not started in Gaming Mode or without a display (it dumped core); in the Deck's
   layout a running game is no longer reported as "No game is active".
@@ -16,14 +16,14 @@
 
 ## 0.2.1 - 2026-12-21
 
-For the Steam Deck only; the desktop packages stay at 0.2.0. First test version, not yet tested on a real Deck.
+Never published; everything here is part of 0.3.0, which has been installed on one Steam Deck (LCD).
 
 - `deck-install.sh`: installs, updates and removes Norn on SteamOS with one command (docs/DECK-INSTALL.md), and can make a
   patched GE-Proton Steam's default.
 - Steam Deck core: `LAYOUT=scopes` protects each game's own systemd scope while it runs; a
   `norn` command for a terminal (docs/CLI.md); a master switch (`norn on`, `norn off`); files for the Deck installer in
   `deck/` (docs/DECK.md).
-- SD card options, off by default, not yet tested on a card: more read-ahead, a cap on unwritten data, preloading games on
+- SD card options, off by default, effect not yet measured: more read-ahead, a cap on unwritten data, preloading games on
   the card into spare memory; `norn storage` reports where games are and how long they waited for storage.
 
 ## 0.2.0 - 2026-12-21

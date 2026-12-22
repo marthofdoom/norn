@@ -69,14 +69,16 @@ step is skipped. The installer checks for missing packages and names them; it do
 ## Install
 
 There are three ways: the Debian package (recommended on Debian, Ubuntu and derivatives), the Flatpak (the window and tray
-only) and `install.sh` from the source. Nothing has been tested with a real game, whichever you choose.
+only) and `install.sh` from the source. This is an early version: memory protection and
+frame times have run with two games so far, GTA V Enhanced on a Steam Deck and Starfield on a desktop ([what has been tried](#limits)).
 
 ### Proton for frame times
 
 Norn does not need a particular Proton, except for frame times. A Proton with the frame-time interface (see "Frame
 times") gives everything with no launch option. Otherwise detailed frame times (1% and 0.1% lows, stutters)
-require a GE-Proton build with Norn's frame-time patch. GE's own releases do not have it; the patched builds are at
-[marthofdoom/proton-ge-custom](https://github.com/marthofdoom/proton-ge-custom/releases). They are unofficial: please do not
+require a GE-Proton build with Norn's frame-time patch. GE's own releases have neither
+([pull request 1164](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164) proposes the interface); the patched build is
+[GE-Proton11-19-merismus](https://github.com/marthofdoom/proton-ge-custom/releases/tag/GE-Proton11-19-merismus), which has the interface. They are unofficial: please do not
 report problems with them to GE or Valve. Other Proton versions give average frame rates only, where they report them.
 
 Wine's precise log times are wrong once the PC has been up for more than 10.67 days (time asleep not counted), so
@@ -310,7 +312,7 @@ For games run through Proton, Norn can note per session the average frame rate, 
 listed in the window's Cache tab, and shows them for a running game in `norn status` and `norn games`. It uses only
 what Proton itself publishes: nothing of Norn's is loaded into or attached to the game, and nothing is read from its
 memory. It is off until you tick "Measure frame rates" on the Launch page (or `norn set frame_times on`), and the
-results are recorded by the watcher. Not tested with a real game.
+results are recorded by the watcher. Tried with the frame-time interface in GTA V Enhanced on a Steam Deck and Starfield on a desktop.
 
 With a Proton that has the frame-time interface, every Proton game is measured, with no launch option: Norn creates a
 folder in `/dev/shm` in which Proton keeps the present times, and reads it. Other Proton builds are measured only for
@@ -405,7 +407,9 @@ it completely.
 ## Limits
 
 - One gaming user per machine is supported: the guest settings the root service changes are shared state.
-- Game mode (core split, L3 split, pausing and the switches) and the RAM cache have not been tested with a real game yet.
+- Tried with real games so far: memory protection and frame times, in GTA V Enhanced on a Steam Deck and Starfield on a desktop (one short
+  run), on one PC and one Deck. The effect of game mode (core split, L3 split, pausing), the RAM cache, live tuning's `auto`
+  mode and the SD card options on a real game has not been measured.
 - Early version. Developed on Debian with KDE Plasma, Steam and an AMD GPU; other setups are untested.
 - The GameMode GPU file is written only for AMD (`amdgpu`) cards. Other GPUs are left alone.
 - Disk priority is not handled yet.
