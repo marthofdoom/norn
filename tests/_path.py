@@ -23,3 +23,4 @@ os.environ["NORN_TUNE_MODE"] = "off"       # a game in a watcher test is not tun
 # never the real frame-time directory, and never the user's own launch settings
 os.environ["PROTON_FRAMETIME_DIR"] = _iso + "/frametime"
 os.environ["NORN_LAUNCH_CONFIG"] = _iso + "/launch.json"
+os.environ["XDG_RUNTIME_DIR"] = _iso + "/run"

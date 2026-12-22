@@ -70,9 +70,10 @@ With `"measure_frames": true` (off by default; the "Measure frame rates" box on 
 A Proton with the frame-time interface (a `win32u.so`, x86_64 or i386, that holds the string `PROTON_FRAMETIME_DIR`)
 publishes present times by itself, and `norn-run` adds nothing to `WINEDEBUG` for it. The watcher creates
 `/dev/shm/proton-frametime-<uid>/` (mode 0700), or the folder `PROTON_FRAMETIME_DIR` names in its environment, reads
-the files there about once a second and removes the folder when measuring is switched off. It opens them read-only,
-reads only those of processes in a running game's process tree, and removes those of processes that have ended. The
-format is in Proton's `docs/FRAMETIME.md`. No launch option is needed. Where several processes or windows present, the
+the files there about once a second. Other readers can share the folder: Norn removes it (when measuring is switched
+off or the watcher stops) only if Norn made it, which it notes in its state directory. It opens the files read-only,
+reads only those of processes in a running game's process tree, and removes a file only when its process has ended and
+it has had no record for 10 seconds. The format is in Proton's `docs/FRAMETIME.md`. No launch option is needed. Where several processes or windows present, the
 running game's numbers are those of the one with the most frames in the last five seconds.
 
 For other known Proton builds:

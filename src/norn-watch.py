@@ -398,19 +398,23 @@ class Watcher:
                 self.move(name, batch)
 
     def shutdown(self):
-        try:
-            self.tune.shutdown()        # first: the layout request must go, whatever fails after it
-        except Exception as e:
-            log("tune error: %r" % (e,))
+        """Every step is tried, whatever the others do."""
+        def step(what, fn, *args):
+            try:
+                fn(*args)
+            except Exception as e:
+                log("%s error: %r" % (what, e))
+
+        step("tune", self.tune.shutdown)        # first: the layout request must go
         for known, what in ((self.comp_known, "companion"), (self.game_known, "game")):
             for k, ours in list(known.items()):
                 if ours:
-                    self.unregister(k, what)
-        self.clear_signal()
-        self.cache.shutdown()
-        self.sdcache.shutdown()
-        self.storage.shutdown()
-        self.frames.shutdown()
+                    step("unregister", self.unregister, k, what)
+        step("signal", self.clear_signal)
+        step("cache manager", self.cache.shutdown)
+        step("SD cache", self.sdcache.shutdown)
+        step("storage wait", self.storage.shutdown)
+        step("frame times", self.frames.shutdown)
 
 
 def main():

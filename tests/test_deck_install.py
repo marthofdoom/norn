@@ -791,6 +791,16 @@ class OwnProton(Base):
         self.assertEqual((s["own_games"], s["own_non_steam"]),
                          ([{"appid": "10", "name": "Ten", "proton": "proton_8"}], 1))
 
+    def test_a_long_list_is_shortened_and_cleaned(self):
+        import norn_proton as np
+        games = [{"appid": str(n), "name": "G%d" % n, "proton": "p"} for n in range(20)]
+        lines = np.own_lines(games, 0)
+        self.assertEqual((len(lines), lines[-1].split(" (")[0]), (17, "  and 5 more"))
+        self.games()
+        spit(self.steam + "/steamapps/appmanifest_10.acf",
+             '"AppState"\n{\n "appid" "10"\n "name" "T\x1b[31me\x07n\u202e"\n}\n')
+        self.assertEqual(np.Proton(self.home).own_choices()[0][0]["name"], "T[31men")
+
     def test_nothing_to_list(self):
         r = self.ok("--yes")
         self.assertNotIn("own Proton", r.stdout)

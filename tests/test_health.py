@@ -6,9 +6,11 @@ import socket
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import _path
 import norn_common as gp
+import norn_framelog as fl
 import norn_health as nh
 
 GIB = 1 << 30
@@ -99,20 +101,58 @@ class Rows(HealthBase):
             self.assertTrue(nh.usable_display({"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": self.tmp.name}))
             self.assertTrue(nh.usable_display({"WAYLAND_DISPLAY": self.tmp.name + "/wayland-0"}))
 
-    def test_game_now_in_the_scopes_layout_names_a_running_game(self):
+    def scopes_game(self, started=None):
+        """A Deck with one running game, in a scope of its own."""
         put(self.root, "/etc/norn.conf", "LAYOUT=scopes\n")
         os.chmod(self.root + "/etc/norn.conf", 0o644)
-        self.assertEqual(self.row("game")["found"], "No game is active.")
+        ticks = 5 if started is None else int(started * os.sysconf("SC_CLK_TCK"))
         for pid, ppid, argv in ((100, 1, "/x/reaper\0SteamLaunch\0AppId=12345\0"), (101, 100, "game.exe\0")):
-            put(self.root, "/proc/%d/stat" % pid, "%d (%s) S %d %s 5 0 0\n"
-                % (pid, "reaper" if pid == 100 else "game.exe", ppid, " ".join("0" * 17)))
+            put(self.root, "/proc/%d/stat" % pid, "%d (%s) S %d %s %d 0 0\n"
+                % (pid, "reaper" if pid == 100 else "game.exe", ppid, " ".join("0" * 17), ticks))
             put(self.root, "/proc/%d/cmdline" % pid, argv)
         self.h.names.name = lambda app: "Example Game"
-        r = self.row("game")
-        self.assertEqual((r["status"], r["found"].split(",")[0]), (nh.ATTENTION, "Running: Example Game"))
-        with open(self.h.signal, "w"):
+        self.h.scope_of = lambda pid: "/x/app.slice/app-steam-app12345-101.scope" if pid == 101 else None
+        self.h.helper = lambda: None
+
+    def low(self, value):
+        put(self.root, gp.CG + "/x/app.slice/app-steam-app12345-101.scope/memory.low", value + "\n")
+
+    def test_game_now_in_the_scopes_layout_is_what_is_in_force(self):
+        self.scopes_game()
+        for value in ("max", "4096"):                       # protected, whatever the signal says
+            self.low(value)
+            r = self.row("game")
+            self.assertEqual((r["status"], r["found"]), (nh.INFO, "A game is active. Protected: Example Game."))
+        self.low("0")
+        with open(self.h.signal, "w"):                      # a fresh signal is not protection
             pass
-        self.assertEqual(self.row("game")["found"], "A game is active.")
+        r = self.row("game")
+        self.assertEqual((r["status"], r["found"]), (nh.ATTENTION, "Not protected: Example Game."))
+
+    def test_game_now_takes_the_helpers_word_only_when_the_scope_cannot_be_read(self):
+        self.scopes_game()
+        self.assertEqual(self.row("game")["status"], nh.NA)
+        self.h.helper = lambda: {"game_active": True, "scopes": {"games": 1}, "protect": {"on": True}}
+        self.assertEqual(self.row("game")["found"], "A game is active. Protected: Example Game.")
+        self.low("0")
+        self.assertEqual(self.row("game")["status"], nh.ATTENTION)
+        self.h.helper = lambda: {"game_active": False, "protect": {"on": False}}
+        r = self.row("game")
+        self.assertEqual(r["status"], nh.INFO)
+        self.assertIn("Protection is off", r["found"])
+        self.assertNotIn("Not protected", r["found"])
+
+    def test_game_now_waits_for_a_game_that_just_started(self):
+        self.scopes_game(started=time.clock_gettime(time.CLOCK_BOOTTIME) - 2)
+        self.low("0")
+        r = self.row("game")
+        self.assertEqual((r["status"], r["found"]), (nh.INFO, "Just started, not protected yet: Example Game."))
+
+    def test_the_runtime_directory_without_the_variable(self):
+        with mock.patch.dict(os.environ):
+            del os.environ["XDG_RUNTIME_DIR"]
+            self.assertEqual(gp.signal_path(), "/run/user/%d/norn/game-active" % os.getuid())
+            self.assertEqual(fl.live_path(), "/run/user/%d/norn/frames-now.json" % os.getuid())
 
     def test_services(self):
         self.assertEqual(self.row("services")["status"], nh.OK)

@@ -66,7 +66,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.t = self.tmp.name
         self.dir = self.t + "/frametime"
-        self.reader = ft.Reader(self.dir)
+        self.reader = ft.Reader(self.dir, marker=self.t + "/state/interface-folder")
         self.pid = self.sleeper().pid
 
     def sleeper(self):
@@ -112,10 +112,10 @@ class Directory(Base):
             f.write("keep")
         os.symlink(victim, self.dir + "/123")
         os.mkdir(self.dir + "/456")
-        for name in ("notes", "12a", ".12", "12.tmp", "789"):
+        for name in ("notes", "12a", ".12", "12.tmp", "789"):     # 789: a published name, but no ring
             open(self.dir + "/" + name, "w").close()
         self.assertFalse(self.reader.remove())
-        self.assertEqual(sorted(os.listdir(self.dir)), sorted(["123", "456", "notes", "12a", ".12", "12.tmp"]))
+        self.assertEqual(sorted(os.listdir(self.dir)), sorted(["123", "456", "789", "notes", "12a", ".12", "12.tmp"]))
         self.assertEqual(read(victim), "keep")
 
     def test_a_directory_that_is_not_ours_is_left_alone(self):
@@ -133,6 +133,28 @@ class Directory(Base):
         self.assertFalse(self.reader.create())
         self.assertTrue(self.reader.remove())
         self.assertEqual(os.listdir(self.dir), ["5"])
+
+
+    def test_another_readers_folder_is_used_and_left(self):
+        os.mkdir(self.dir, 0o700)
+        self.assertTrue(self.reader.create())
+        self.writer().frames(3, 10)
+        self.assertEqual(len(self.poll()[self.pid][0]), 3)
+        self.assertTrue(self.reader.remove())
+        self.assertEqual(os.listdir(self.dir), [str(self.pid)])
+
+    def test_a_folder_stays_ours_for_a_later_run_but_not_its_successor(self):
+        self.reader.create()
+        again = ft.Reader(self.dir, marker=self.reader.marker)
+        self.assertTrue(again.create())
+        os.rename(self.dir, self.dir + ".old")
+        os.mkdir(self.dir, 0o700)                           # someone else made it anew
+        self.assertTrue(again.remove())
+        self.assertTrue(os.path.isdir(self.dir))
+        os.rmdir(self.dir)
+        os.rename(self.dir + ".old", self.dir)
+        self.assertTrue(again.remove())
+        self.assertFalse(os.path.exists(self.dir))
 
 
 class Reading(Base):
@@ -176,6 +198,10 @@ class Reading(Base):
                 self.assertEqual(self.poll(), {})
                 self.assertTrue(os.path.exists(w.path))     # its writer lives
                 os.unlink(w.path)
+        big = self.writer(capacity=1 << 15)                 # over 1 MiB, though the file is all there
+        big.present(1)
+        self.assertEqual(self.poll(), {})
+        os.unlink(big.path)
         for size in (0, 10, 4096, 69631):
             w = self.writer()
             w.frames(5, 10)
@@ -217,20 +243,62 @@ class Reading(Base):
         self.assertEqual(self.poll(), {})
         self.assertEqual(len(self.poll(other)[other][0]), 3)
 
-    def test_dead_and_reused_pids(self):
+    def test_a_file_goes_when_its_process_is_gone_and_it_is_quiet(self):
         gone = dead_pid()
-        w = self.writer(pid=gone)
-        w.frames(3, 10)
-        self.assertEqual(len(self.poll(gone)[gone][0]), 3)  # its last records, then the file goes
+        w = self.writer(pid=gone, created=1)
+        w.frames(3, 10)                                     # records of just now
+        self.assertEqual(len(self.poll(gone)[gone][0]), 3)
+        self.assertEqual(self.poll(gone), {})
+        self.assertTrue(os.path.exists(w.path))
+        w.present(time.monotonic_ns() - 11 * 10 ** 9)       # its newest record is old
+        self.poll(gone)
         self.assertFalse(os.path.exists(w.path))
+        empty = self.writer(pid=dead_pid(), created=1)      # no record at all: the file's creation counts
+        self.poll()
+        self.assertFalse(os.path.exists(empty.path))
+
+    def test_reused_pids(self):
         old = self.writer(created=1)                        # made long before this process started
-        old.frames(3, 10)
+        old.frames(3, 10, start=time.monotonic_ns() - 60 * 10 ** 9)
         self.assertEqual(self.poll(), {})
         self.assertFalse(os.path.exists(old.path))
-        for pid in (dead_pid(), self.pid):
-            open("%s/.%d.tmp" % (self.dir, pid), "w").close()
+        recent = self.writer(created=1)
+        recent.frames(3, 10)
+        self.assertEqual(self.poll(), {})                   # not this process's records
+        self.assertTrue(os.path.exists(recent.path))        # but not quiet yet
+
+    def test_a_published_name_without_the_magic_stays(self):
+        for name, data in (("%d" % dead_pid(), b"x" * 100), ("%d" % self.pid, b"")):
+            with open("%s/%s" % (self.dir, name), "wb") as f:
+                f.write(data)
+            os.utime("%s/%s" % (self.dir, name), (1, 1))
         self.poll()
-        self.assertEqual(os.listdir(self.dir), [".%d.tmp" % self.pid])
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+
+    def test_unpublished_files_of_dead_processes(self):
+        for pid, age in ((dead_pid(), 60), (dead_pid(), 0), (self.pid, 60)):
+            name = "%s/.%d.tmp" % (self.dir, pid)
+            open(name, "w").close()
+            os.utime(name, (time.time() - age,) * 2)
+        self.poll()
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+
+    def test_a_first_thread_that_ended_while_others_run(self):
+        def stat_of(state, threads):
+            os.makedirs(self.t + "/proc/7", exist_ok=True)
+            with open(self.t + "/proc/7/stat", "w") as f:
+                f.write("7 (a) b) %s %s %d 0 500 0\n" % (state, " ".join("0" * 16), threads))
+            return ft.process_start(7, self.t + "/proc")
+        self.assertIsNotNone(stat_of("Z", 3))
+        self.assertIsNone(stat_of("Z", 1))
+        self.assertIsNone(stat_of("X", 3))
+
+    def test_failed_presents_are_no_frames(self):
+        w = self.writer()
+        t = time.monotonic_ns() - 10 ** 9
+        for i, flags in enumerate((1, 0x101, 2, 0x102)):
+            w.present(t + i, flags=flags)
+        self.assertEqual([f for _t, _s, f in self.poll()[self.pid][0]], [1, 2])
 
     def test_a_file_made_again_starts_over(self):
         w = self.writer()
@@ -246,7 +314,7 @@ class Reading(Base):
 
         def write():
             for i in range(total):
-                w.present(start + i, surface=i, flags=i)
+                w.present(start + i, surface=i, flags=i & 0xff)
                 if i % 500 == 499:
                     time.sleep(0.001)
 
@@ -346,6 +414,54 @@ class Watching(Base):
         self.m.shutdown()
         self.assertFalse(os.path.exists(self.dir))
 
+    def test_a_file_made_again_leaves_no_long_frame(self):
+        self.tick()
+        w = self.writer()
+        now = time.monotonic_ns()
+        w.frames(100, 10, start=now - 3 * 10 ** 9)
+        self.tick()
+        os.unlink(w.path)
+        self.writer().frames(100, 10, start=now - 16 * 10 ** 8)         # 0.4 s after the last one: no pause, no frame
+        self.m.poll()
+        stream = self.m.sessions[self.key].ring.streams[(self.pid, 0x20010)]
+        self.assertEqual((stream.stats.frames, round(stream.stats.total, 2)), (198, 1.98))
+
+    def log_lines(self, n, start_us, step_us):
+        with open(self.t + "/wine/12345.log", "a") as f:
+            f.write("".join("%d.%06d:0020:0024:trace:frametime:wglSwapBuffers hdc 0000000000050021\n"
+                            % divmod(start_us + i * step_us, 10 ** 6) for i in range(n)))
+
+    def test_the_tuner_does_not_get_the_logs_frames_again_from_the_rings_history(self):
+        got = []
+        self.m.sink = lambda key, window, t, dt: got.append(t)
+        self.tick()
+        start, wine = time.monotonic_ns() - 2 * 10 ** 9, fl.wine_now() - 2 * 10 ** 6
+        self.log_lines(100, wine, 10000)                    # the log first: 1 s of frames
+        self.tick()
+        self.assertEqual(len(got), 99)
+        self.writer().frames(200, 10, start=start)          # then the ring, reaching back over the same second
+        self.tick()
+        self.assertLess(len(got), 99 + 103)
+        self.assertGreater(len(got), 99 + 97)
+
+    def test_a_ring_without_frames_yet_silences_a_late_log(self):
+        got = []
+        self.m.sink = lambda key, window, t, dt: got.append(t)
+        self.tick()
+        self.writer()
+        self.tick()
+        self.log_lines(100, fl.wine_now() - 10 ** 6, 10000)
+        self.tick()
+        self.assertEqual(got, [])
+
+    def test_the_live_window_looks_at_the_last_seconds_only(self):
+        class Counts(dict):
+            def items(self):
+                raise AssertionError("the whole session was gone through")
+        stream = fl.Stream(0)
+        stream.stats.counts = Counts({1: 500, 94: 7, 97: 3, 100: 2, 101: 1})
+        self.assertEqual(stream.lately(100 * 10 ** 6), 6)
+
     def test_lost_records_are_reported_and_leave_no_long_frame(self):
         self.tick()
         w = self.writer()
@@ -421,7 +537,9 @@ class Watching(Base):
         fl.Monitor(dry=True, enabled=lambda: True, ring=self.reader).tick({})
         self.assertFalse(os.path.exists(self.dir))
         self.reader.create()
-        open("%s/.%d.tmp" % (self.dir, dead_pid()), "w").close()
+        name = "%s/.%d.tmp" % (self.dir, dead_pid())
+        open(name, "w").close()
+        os.utime(name, (1, 1))
         fl.Monitor(dry=True, enabled=lambda: True, ring=self.reader).tick({})
         self.assertEqual(len(os.listdir(self.dir)), 1)
 

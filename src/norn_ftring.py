@@ -2,7 +2,9 @@
 publishes a ring of records in a file named after its PID, in a directory that a reader creates. Making the directory
 switches publishing on, removing it switches it off. Files are only ever opened for reading (a reader that truncated
 one would crash the game) and are read with pread, never mapped, so a short file cannot raise SIGBUS. Nothing is read
-from a game's memory or environment; the only thing looked at in /proc is a writer's stat line."""
+from a game's memory or environment; the only thing looked at in /proc is a writer's stat line. There can be several
+readers: a file is removed only when its process is gone and it has had no new record for a while, and the folder only
+by the reader that made it."""
 # norn-managed-file
 import os
 import re
@@ -18,11 +20,13 @@ HEADER = struct.Struct("<8s6IQQI")
 HEAD_AT = 48
 RECORD = struct.Struct("<QIII")         # time_ns, duration_ns, surface, flags; the rest of a record is reserved
 MIN_RECORD = 32
-MAX_FILE = 16 << 20                     # a ring larger than this is refused
+MAX_FILE = 1 << 20                      # a ring larger than this is refused
 MAX_NAMES = 512
 NAME_RE = re.compile(r"([0-9]{1,10})|\.([0-9]{1,10})\.tmp")
 SLACK_NS = 100 * 10 ** 6                # a process start is only known to the clock tick
 WRAP = 0xFFFFFFFF
+FAILED = 0x100                          # flags: the present call failed, so it is no frame
+QUIET_S = 10                            # a file of a process that is gone stays until it has had no record this long
 
 
 def default_dir():
@@ -40,7 +44,8 @@ def process_start(pid, proc="/proc"):
         with open("%s/%d/stat" % (proc, pid), "rb") as f:
             raw = f.read()
         rest = raw[raw.rindex(b")") + 2:].split()
-        if rest[0] in (b"Z", b"X"):
+        # "Z" with more than one thread: only the first thread has ended, the others still present
+        if rest[0] == b"X" or rest[0] == b"Z" and int(rest[17]) <= 1:
             return None
         return int(rest[19]) * 10 ** 9 // os.sysconf("SC_CLK_TCK")
     except (FileNotFoundError, ProcessLookupError):
@@ -54,6 +59,16 @@ def reused(started, created_ns):
     process's does not). Time asleep before the process started is not known, so all of it is allowed for."""
     asleep = max(0, time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns())
     return started - asleep > created_ns + SLACK_NS
+
+
+def has_magic(fd):
+    return os.pread(fd, len(MAGIC), 0) == MAGIC
+
+
+def newest_ns(fd, h):
+    """The time of the newest record, or of the file's creation when it has none."""
+    at = h["header_size"] + ((h["head"] - 1) & (h["capacity"] - 1)) * h["record_size"]
+    return int.from_bytes(os.pread(fd, 8, at), "little") or h["created"]
 
 
 def header(fd, size, pid):
@@ -104,7 +119,7 @@ def records(fd, h, ring):
             lost += 1
             continue
         t, _duration, surface, flags = RECORD.unpack_from(data, k * size)
-        if 0 < t <= latest:
+        if 0 < t <= latest and not flags & FAILED:
             out.append((t, surface, flags))
     return out, lost
 
@@ -112,10 +127,12 @@ def records(fd, h, ring):
 class Reader:
     """The directory and the files in it. Nothing here blocks, and no error of a file or of the directory is raised."""
 
-    def __init__(self, directory=None, proc="/proc"):
+    def __init__(self, directory=None, proc="/proc", marker=None):
         self.dir = directory or default_dir()
         self.proc = proc
+        self.marker = marker            # a file that notes which folder we made; without one none is ever removed
         self.rings = {}                 # pid -> Ring
+        self.renewed = set()            # PIDs whose file the last poll began to read: new, or another than before
 
     def open_dir(self):
         """A descriptor of the directory if it is ours (a real directory, owned by us, writable by nobody else)."""
@@ -135,17 +152,42 @@ class Reader:
         """Switch publishing on. True when the directory is there and ours."""
         if not self.dir:
             return False
+        made = False
         try:
             os.mkdir(self.dir, 0o700)
+            made = True
         except FileExistsError:
-            pass
+            pass                        # ours from before, or another reader's: used either way
         except OSError:
             return False
         fd = self.open_dir()
         if fd is None:
             return False
-        os.close(fd)
+        try:
+            if made and self.marker:
+                os.makedirs(os.path.dirname(self.marker), mode=0o700, exist_ok=True)
+                with open(self.marker, "w") as f:
+                    f.write(self.folder_id(fd))
+        except OSError:
+            pass                        # not noted: the folder will be left when switching off
+        finally:
+            os.close(fd)
         return True
+
+    @staticmethod
+    def folder_id(fd):
+        """What tells one folder from another of the same name, also after a restart of the machine."""
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+        st = os.fstat(fd)
+        return "%s %d %d" % (boot, st.st_dev, st.st_ino)
+
+    def made_by_us(self, fd):
+        try:
+            with open(self.marker) as f:
+                return f.read() == self.folder_id(fd)
+        except (OSError, TypeError):
+            return False
 
     @staticmethod
     def names(fd):
@@ -165,15 +207,33 @@ class Reader:
         except OSError:
             pass
 
+    @staticmethod
+    def published(fd, name):
+        """Whether the file of this published name is a ring: anything else of that name is not ours to remove."""
+        try:
+            f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except OSError:
+            return False
+        try:
+            return stat.S_ISREG(os.fstat(f).st_mode) and has_magic(f)
+        except OSError:
+            return False
+        finally:
+            os.close(f)
+
     def remove(self):
-        """Switch publishing off: the writers' files and the directory. False when a directory of ours is still there."""
+        """Switch publishing off, if the folder is one we made: the writers' files and the directory. False when a
+        directory we made is still there. Another reader's is left with all it holds."""
         self.rings.clear()
         fd = self.open_dir()
         if fd is None:
             return True
         try:
+            if not self.made_by_us(fd):
+                return True
             for name in self.names(fd):
-                self.unlink(fd, name)
+                if name.startswith(".") or self.published(fd, name):
+                    self.unlink(fd, name)
         finally:
             os.close(fd)
         try:
@@ -182,12 +242,17 @@ class Reader:
             pass
         except OSError:
             return False                # holds something that is not ours, or a file made just now
+        try:
+            os.unlink(self.marker)
+        except OSError:
+            pass
         return True
 
     def poll(self, wanted):
-        """{pid: (new records, lost records)} of the wanted PIDs. Files of dead processes, and of PIDs that now
-        belong to another process, are removed."""
+        """{pid: (new records, lost records)} of the wanted PIDs. Files of processes that are gone, or whose PID now
+        belongs to another process, are removed once they have been quiet for QUIET_S."""
         out, seen = {}, set()
+        self.renewed.clear()
         fd = self.open_dir()
         if fd is None:
             self.rings.clear()
@@ -198,7 +263,7 @@ class Reader:
                 pid = int(m.group(1) or m.group(2))
                 started = process_start(pid, self.proc)
                 if m.group(2):          # a writer's file before it is published
-                    if started is None:
+                    if started is None and self.quiet_since(fd, name) > QUIET_S:
                         self.unlink(fd, name)
                     continue
                 try:
@@ -217,26 +282,36 @@ class Reader:
             del self.rings[pid]
         return out
 
+    @staticmethod
+    def quiet_since(dirfd, name):
+        """Seconds since the file was last written through the file system, 0 when that cannot be told."""
+        try:
+            return time.time() - os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_mtime
+        except OSError:
+            return 0
+
     def read(self, dirfd, name, pid, started, wanted):
         """((records, lost) or None, whether the file stays)."""
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or not has_magic(fd):
                 return None, True
             h = header(fd, st.st_size, pid)
-            if h is None:
-                return None, started is not None
-            if started and reused(started, h["created"]):
-                return None, False
+            if h is None:               # another version, say: nothing to read its records' times from
+                return None, started is not None or time.time() - st.st_mtime <= QUIET_S
+            gone = started is None
+            other = bool(started) and reused(started, h["created"])      # the writer is gone, its PID taken again
             got = None
-            if wanted:
+            if wanted and not other:
                 ident = (st.st_dev, st.st_ino, h["created"])
                 ring = self.rings.get(pid)
                 if ring is None or ring.ident != ident:
                     ring = self.rings[pid] = Ring(ident, h["head"], h["capacity"])
+                    self.renewed.add(pid)
                 new, lost = records(fd, h, ring)
                 got = (new, lost) if new or lost else None
-            return got, started is not None         # a dead writer's last records were just read
+            stays = not (gone or other) or time.monotonic_ns() - newest_ns(fd, h) <= QUIET_S * 10 ** 9
+            return got, stays
         finally:
             os.close(fd)

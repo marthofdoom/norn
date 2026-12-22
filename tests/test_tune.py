@@ -507,12 +507,14 @@ class Sessions(World):
         def fail():
             raise RuntimeError("no")
         w.cache.shutdown = fail
-        with self.assertRaises(RuntimeError):
-            w.shutdown()
-        self.assertEqual(order, ["tune", "gamemode"])
+        w.sdcache.shutdown = lambda: order.append("sd")
+        w.storage.shutdown = fail
+        w.frames.shutdown = lambda: order.append("frames")
+        w.shutdown()                                         # a failing step does not stop the later ones
+        self.assertEqual(order, ["tune", "gamemode", "sd", "frames"])
         w.tune.shutdown, w.cache.shutdown = fail, lambda: None
         w.shutdown()                                         # a failing tuner does not stop the rest
-        self.assertEqual(order[-1], "gamemode")
+        self.assertEqual(order[-3:], ["gamemode", "sd", "frames"])
 
     def test_a_capped_game_is_left_alone(self):
         t = self.play(900, cap=60)

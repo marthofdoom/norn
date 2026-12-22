@@ -411,8 +411,8 @@ def tree_active(procs, root, launchers, ignore):
 
 
 def signal_path(run_dir=None):
-    d = run_dir or os.environ.get("XDG_RUNTIME_DIR")
-    return os.path.join(d, APP_ID, "game-active") if d else None
+    d = run_dir or os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    return os.path.join(d, APP_ID, "game-active")
 
 
 def signal_fresh(path=None, now=None):

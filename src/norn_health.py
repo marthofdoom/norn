@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 
 import norn_common as gp
 import norn_verify
@@ -30,6 +31,7 @@ OK, ATTENTION, INFO, NA = "OK", "Attention", "Info", "Not available"
 INTENTIONAL = "OK (intentional)"
 GIB4 = 4 << 30
 MAP_COUNT_MIN = 1048576
+PROTECT_AFTER = 10              # seconds a game runs before missing protection is called that
 CONF_PATH = "/etc/norn.conf"
 
 
@@ -95,6 +97,21 @@ def usable_display(env=os.environ):
     return bool(m) and os.path.exists("/tmp/.X11-unix/X" + m.group(1))
 
 
+def game_scope(pid):
+    import norn_sdcache         # the scopes layout only; not part of the Flatpak's window
+    return norn_sdcache.scope_of(pid)
+
+
+def helper_status():
+    """The root helper's status, or None when it cannot be asked or is not current."""
+    try:
+        import norn_switches
+        st = norn_switches.Client().status()
+        return st if st.get("helper") == "ok" else None
+    except Exception:
+        return None
+
+
 def user_groups():
     try:
         return {grp.getgrgid(g).gr_name for g in os.getgroups()}
@@ -113,6 +130,8 @@ class Health:
         self.groups = user_groups
         self.service_active = gp.systemctl_active
         self.display = usable_display
+        self.scope_of = game_scope
+        self.helper = helper_status
         self.gaming_mode = lambda: (os.environ.get("XDG_CURRENT_DESKTOP") == "gamescope"
                                     or self.service_active(True, "gamescope-session.target") is True)
         self.group_exists = lambda n: bool(self._grp(n))
@@ -374,19 +393,42 @@ class Health:
         return row("conf", item, INFO, found)
 
     def game_now(self):
+        """In the scopes layout: whether protection is in force for each running game, not what the watcher signalled."""
         item = "Game mode active now"
-        if gp.signal_fresh(self.signal):
-            return row("game", item, INFO, "A game is active.")
-        if "scopes" in (gp.conf_layout(self.conf_file, self.conf_owner), gp.forced_layout()):
-            # each game has a scope of its own here: say what runs, not only what the watcher signalled
-            proc = self.p("/proc")
-            procs, launchers = gp.scan(proc=proc), gp.load_launchers()
-            names = sorted(self.names.name(gp.appid(p)) for pid, p in procs.items()
-                           if gp.is_reaper(p) and gp.tree_active(procs, pid, *launchers))
-            if names:
-                return row("game", item, ATTENTION, "Running: %s, but the watcher has not signalled a game, so nothing "
-                           "is protected for it." % ", ".join(names), "Run: norn logs")
-        return row("game", item, INFO, "No game is active.")
+        if "scopes" not in (gp.conf_layout(self.conf_file, self.conf_owner), gp.forced_layout()):
+            on = gp.signal_fresh(self.signal)
+            return row("game", item, INFO, "A game is active." if on else "No game is active.")
+        procs, launchers = gp.scan(proc=self.p("/proc")), gp.load_launchers()
+        games = {self.names.name(gp.appid(p)): pid for pid, p in procs.items()
+                 if gp.is_reaper(p) and gp.tree_active(procs, pid, *launchers)}
+        if not games:
+            return row("game", item, INFO, "No game is active.")
+        st = self.helper()
+        if st and (st.get("protect") or {}).get("on") is False:
+            return row("game", item, INFO, "Running: %s. Protection is off, so nothing is protected."
+                       % ", ".join(sorted(games)), "Run: norn on")
+        by_helper = bool(st and st.get("game_active") and (st.get("scopes") or {}).get("games", 0) >= len(games))
+        uptime, hz = time.clock_gettime(time.CLOCK_BOOTTIME), os.sysconf("SC_CLK_TCK")
+        state = {}
+        for name, pid in sorted(games.items()):
+            scope = next(filter(None, (self.scope_of(x) for x in gp.descendants(procs, pid))), None)
+            low = self.rd(gp.CG + scope + "/memory.low") if scope else None
+            if low == "max" or (low or "").isdigit() and int(low) > 0 or low is None and by_helper:
+                kind = "on"
+            elif uptime - procs[pid].start / hz < PROTECT_AFTER:
+                kind = "new"
+            elif low is None and scope and st is None:
+                kind = "unknown"
+            else:
+                kind = "off"
+            state.setdefault(kind, []).append(name)
+        words = (("off", "Not protected: %s."), ("unknown", "Protection could not be read: %s."),
+                 ("new", "Just started, not protected yet: %s."), ("on", "Protected: %s."))
+        found = " ".join(text % ", ".join(state[k]) for k, text in words if k in state)
+        if list(state) == ["on"]:
+            found = "A game is active. " + found
+        status = ATTENTION if "off" in state else NA if "unknown" in state else INFO
+        return row("game", item, status, found, "Run: norn logs" if "off" in state else "")
 
     def cpu_info(self):
         out = []

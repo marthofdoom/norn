@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import norn_common as gp  # noqa: E402
@@ -19,6 +20,7 @@ import norn_steamopts as so  # noqa: E402
 STEAM_PATH = (b"installconfigstore", b"software", b"valve", b"steam")
 MAPPING = b"CompatToolMapping"
 PRIORITY = "75"
+LISTED = 15             # games named in the text list of own Proton settings
 
 
 def config_file(home):
@@ -253,7 +255,7 @@ class Proton:
             if gp.is_non_steam(app):
                 other += 1
             elif app in installed and not so.TOOL_NAME_RE.match(installed[app]):
-                games.append({"appid": app, "name": installed[app], "proton": tool})
+                games.append({"appid": app, "name": printable(installed[app]), "proton": printable(tool)})
         return sorted(games, key=lambda g: (g["name"].lower(), g["appid"])), other
 
     def status(self, name):
@@ -285,11 +287,18 @@ class Proton:
             return True
 
 
+def printable(text):
+    """Without control characters: names come from files and go to a terminal."""
+    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))
+
+
 def own_lines(games, other):
     out = []
     if games:
         out.append("Games with their own Proton setting, which do not follow the default (not changed):")
-        out += ["  %s: %s" % (g["name"], g["proton"]) for g in games]
+        out += ["  %s: %s" % (g["name"], g["proton"]) for g in games[:LISTED]]
+        if len(games) > LISTED:
+            out.append("  and %d more (norn proton status --json lists them all)" % (len(games) - LISTED))
     if other:
         out.append("Non-Steam entries with their own Proton setting: %d" % other)
     return out

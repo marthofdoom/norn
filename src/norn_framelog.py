@@ -88,8 +88,8 @@ def wine_log_path(appid):
 
 def live_path():
     """Where the monitor writes the running games' numbers, for the "norn" command."""
-    run = os.environ.get("XDG_RUNTIME_DIR")
-    return os.path.join(run, gp.APP_ID, "frames-now.json") if run else None
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    return os.path.join(run, gp.APP_ID, "frames-now.json")
 
 
 def read_live():
@@ -210,6 +210,11 @@ class Stream:
     def since(self, start):
         """Frames drawn from the given moment (microseconds) on, to the second."""
         return sum(n for sec, n in self.stats.counts.items() if sec >= start // 1000000)
+
+    def lately(self, now):
+        """since() of the last LIVE_WINDOW seconds, without going through the whole session."""
+        sec = now // 1000000
+        return sum(self.stats.counts.get(s) or 0 for s in range(sec - LIVE_WINDOW, sec + 2))
 
 
 class Counter:
@@ -485,6 +490,8 @@ class Session:
         self.frames = Frames(after, clock)
         self.ring = Frames(0, None)     # from the frame-time interface; its own clock
         self.lost = 0                   # records of the interface overwritten before they were read
+        self.ring_seen = False          # the game has a ring of the interface
+        self.logged = 0                 # Wine's time of the newest frame the log gave the tuner
         self.proton = None              # None: not looked yet; else whether it is a Proton game
         self.provided = False           # its Proton has the interface
         self.wall = time.time()
@@ -516,7 +523,7 @@ class Monitor:
         self.upto = {}                  # appid -> microseconds already used by a stored session
         self.asking = None
         self.enabled = enabled or (lambda: norn_launch.load_config()["measure_frames"])
-        self.ring = ring or norn_ftring.Reader()
+        self.ring = ring or norn_ftring.Reader(marker=os.path.join(state_dir(), "interface-folder"))
         self.on = None                  # the frame measuring switch as last seen; None: not yet
         self.leftover = False           # switched off, but the interface's directory could not be removed
         self.owner = {}                 # PID in a game's process tree -> reaper (pid, start)
@@ -536,23 +543,26 @@ class Monitor:
                 self.sessions[k] = Session(appid, path, self.clock(), self.used(appid, path), self.now)
                 if self.sink:
                     self.connect(k, self.sessions[k])
+        if self.on and procs is not None:
+            self.attribute(games, procs)
+            self.poll()                 # before the logs: the tuner takes a game with a ring from the ring only
         for s in self.sessions.values():
             self.follow(s)
             if s.tail.seen or s.ring.streams:
                 self.sample(s)
-        if self.on and procs is not None:
-            self.attribute(games, procs)
-            self.poll()
 
     def connect(self, k, s):
         """Give the live tuner every frame of this game, from one source only and always in Wine's clock (the interface
         stamps CLOCK_MONOTONIC, the log CLOCK_MONOTONIC_RAW; the two drift apart slowly)."""
         def from_log(window, t, dt):
-            if not s.ring.streams:
+            if not s.ring_seen:
+                s.logged = max(s.logged, t)
                 self.sink(k, window, t, dt)
 
         def from_ring(window, t, dt):
-            self.sink(k, window, t + wine_now() - time.monotonic_ns() // 1000, dt)
+            t += wine_now() - time.monotonic_ns() // 1000
+            if t > s.logged + 1000:     # the ring's first read reaches back over what the log already gave
+                self.sink(k, window, t, dt)
         s.frames.sink, s.ring.sink = from_log, from_ring
 
     def switch(self):
@@ -592,7 +602,13 @@ class Monitor:
         if not self.on or self.dry:        # reading also removes the files of ended processes
             return
         try:
-            for pid, (new, lost) in self.ring.poll(set(self.owner)).items():
+            got = self.ring.poll(set(self.owner))
+            for pid in self.ring.renewed:
+                s = self.sessions.get(self.owner.get(pid))
+                if s is not None:
+                    s.ring_seen = True
+                    self.gap_of(s, pid)         # another file than before: no frame across the two
+            for pid, (new, lost) in got.items():
                 s = self.sessions.get(self.owner.get(pid))
                 if s is None:
                     continue
@@ -600,9 +616,7 @@ class Monitor:
                     if not s.lost:
                         log("AppId=%d: frame records were lost (read too late)" % s.appid)
                     s.lost += lost
-                    for key, stream in s.ring.streams.items():
-                        if key[0] == pid:
-                            stream.joined = False
+                    self.gap_of(s, pid)
                 for t, surface, _flags in sorted(new):     # written as calls return: not always in order
                     s.ring.frame((pid, surface), t // 1000)
             self.publish()
@@ -611,12 +625,18 @@ class Monitor:
                 self.failed = True
                 log("frame-time interface error: %r" % (e,))
 
+    @staticmethod
+    def gap_of(s, pid):
+        for key, stream in s.ring.streams.items():
+            if key[0] == pid:
+                stream.joined = False
+
     def live(self, s):
         """What is shown about a running game."""
         if s.ring.streams:
-            since = time.monotonic_ns() // 1000 - LIVE_WINDOW * 1000000
-            window = max(s.ring.streams.values(), key=lambda x: x.since(since))
-            r = s.ring.result(window if window.since(since) else None)
+            now = time.monotonic_ns() // 1000
+            window = max(s.ring.streams.values(), key=lambda x: x.lately(now))
+            r = s.ring.result(window if window.lately(now) else None)
         elif s.frames.lines or s.frames.fps:
             r = s.frames.result()
         else:
@@ -629,7 +649,7 @@ class Monitor:
 
     def publish(self):
         path = live_path()
-        if self.dry or not path:
+        if self.dry:
             return
         if not self.sessions:
             self.unpublish()
@@ -643,7 +663,7 @@ class Monitor:
 
     def unpublish(self):
         path = live_path()
-        if path and (self.published or self.on is None):
+        if self.published or self.on is None:
             try:
                 os.unlink(path)
             except OSError:
@@ -722,4 +742,4 @@ class Monitor:
             self.finish(k)
         if not self.dry:
             self.unpublish()
-            self.ring.remove()          # nobody reads now: the games stop writing; made again at the next start
+            self.ring.remove()          # if we made it: the games stop writing; made again at the next start
