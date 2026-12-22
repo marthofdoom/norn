@@ -22,15 +22,22 @@ VAR_NEED_MB=30
 HOME_NEED_MB=100
 PROTON_NEED_MB=3500          # the download (about 500 MB), unpacked (about 2000 MB) and a margin
 SD_KEYS="SD_READAHEAD SD_WRITE_LIMIT SD_PRELOAD"
+CURL_OPTS=(--proto '=https' --retry 2 --connect-timeout 20 --speed-limit 1000 --speed-time 60)
 
 # The part that reads the release file and writes, records and removes files. It runs as root for system files and as the
 # user for the files in the home folder. The release file is only ever read from memory, after its checksum matched.
 read -r -d '' ENGINE <<'PY' || true
-import glob, hashlib, io, os, re, sys, tarfile
+import glob, grp, hashlib, io, os, re, subprocess, sys, tarfile
 
 MARK = b"norn-managed-file"
 APP = "/var/lib/norn-app"
 CONF = "/etc/norn.conf"
+ID = "io.github.marthofdoom.norn"
+NAMED = ("/etc/dbus-1/system.d/", "/etc/dbus-1/system-services/", "/etc/polkit-1/actions/", "/etc/polkit-1/rules.d/")
+# what is looked for when the list of installed files is gone
+KNOWN = ["/etc/systemd/system/norn@.service", "/etc/systemd/system/norn-control.service",
+         "/etc/dbus-1/system.d/" + ID + ".Control.conf", "/etc/dbus-1/system-services/" + ID + ".Control.service",
+         "/etc/polkit-1/actions/" + ID + ".policy", "/etc/atomic-update.conf.d/norn.conf", CONF]
 EXTRA = [("deck/deck-install.sh", APP + "/deck-install.sh", "755", "root")] + [
     ("src/" + m, APP + "/installer/" + m, "644", "root") for m in ("norn_proton.py", "norn_steamopts.py", "norn_common.py")]
 ROOT_MODE = os.geteuid() == 0
@@ -56,9 +63,12 @@ def allowed(dest, owner):
         return dest.startswith(("~/.local/bin/norn", "~/.config/systemd/user/"))
     if dest in (CONF, "/etc/atomic-update.conf.d/norn.conf"):
         return True
-    if dest == APP + "/installed" or dest.startswith(APP + "/.stage"):
+    if dest in (APP + "/installed", APP + "/made-dirs") or dest.startswith(APP + "/.stage"):
         return False
-    return dest.startswith((APP + "/", "/etc/systemd/system/norn", "/etc/dbus-1/system.d/", "/etc/polkit-1/"))
+    for top in NAMED:
+        if dest.startswith(top):
+            return "/" not in dest[len(top):] and dest[len(top):].startswith(ID)
+    return dest.startswith((APP + "/", "/etc/systemd/system/norn"))
 
 
 def real(dest):
@@ -120,6 +130,48 @@ def write(path, data, mode, keep=None):
 def save_record(owner, rec):
     text = "".join("%s\t%s\n" % (d, rec[d]) for d in sorted(rec))
     write(record_path(owner), text.encode(), 0o644)
+
+
+def made_dirs():
+    try:
+        with open(PREFIX + APP + "/made-dirs", encoding="utf-8") as f:
+            return [d for d in f.read().splitlines() if d.startswith("/etc") and os.path.normpath(d) == d]
+    except FileNotFoundError:
+        return []
+
+
+def make_dirs(dests):
+    """Create the missing folders of system files, and record them so that uninstall removes only those."""
+    missing = set()
+    for dest in dests:
+        d = os.path.dirname(dest)
+        while not dest.startswith(APP + "/") and d != "/" and not os.path.lexists(real(d)):
+            missing.add(d)
+            d = os.path.dirname(d)
+    if not missing:
+        return
+    write(PREFIX + APP + "/made-dirs", "".join(d + "\n" for d in sorted(set(made_dirs()) | missing)).encode(), 0o644)
+    for d in sorted(missing, key=len):
+        rules = d == "/etc/polkit-1/rules.d"          # polkit's own owner and mode for this one
+        os.mkdir(real(d), 0o755)
+        if rules and ROOT_MODE:
+            os.chown(real(d), 0, grp.getgrnam("polkitd").gr_gid)
+        os.chmod(real(d), 0o750 if rules else 0o755)
+
+
+def disable_unit(dest, owner):
+    """A unit that is about to be removed is disabled and stopped first."""
+    top = "/etc/systemd/system/" if owner == "root" else "~/.config/systemd/user/"
+    name = os.path.basename(dest)
+    if os.path.dirname(dest) + "/" != top or not name.endswith((".service", ".socket", ".timer", ".path")) \
+            or not ours(real(dest)):
+        return
+    names = [name]
+    if "@." in name:                                   # a template: its enabled instances
+        stem, ext = name.split("@.", 1)
+        names = sorted({os.path.basename(f) for f in glob.glob(glob.escape(real(top)) + "*.wants/" + stem + "@*." + ext)})
+    for n in names:
+        subprocess.run(["systemctl"] + (["--user"] if owner == "user" else []) + ["disable", "--now", n], check=False)
 
 
 def release(path, want):
@@ -219,11 +271,14 @@ def install(owner, path, want, dry):
             both[dest] = ",".join(x for x in (both.get(dest), s) if x)
     save_record(owner, both)                  # before the files: an interrupted run can still be undone
     stop(owner + "-record")
+    if owner == "root":
+        make_dirs(plan)
     for dest, (data, mode) in plan.items():
         write(real(dest), data, mode)
         print("installed %s" % real(dest))
         stop(owner + "-file")
     for dest in stale:
+        disable_unit(dest, owner)
         drop(dest, owner, old[dest])
     final = {d: sha(data) for d, (data, _m) in plan.items()}
     final.update(kept)
@@ -274,14 +329,27 @@ def drop(dest, owner, sums):
 
 def remove(owner, dry):
     rec = load_record(owner)
+    listed = bool(rec)
+    if owner == "root" and not listed:
+        rec = {d: "" for d in KNOWN if ours(real(d))}
     for dest, sums in rec.items():
         if dry:
             print("would remove %s" % real(dest))
         else:
             drop(dest, owner, sums)
             stop(owner + "-removed")
-    if not dry and rec:
+    if dry:
+        return
+    if listed:
         os.unlink(record_path(owner))
+    if owner == "root":
+        for d in sorted(made_dirs(), key=len, reverse=True):
+            try:
+                os.rmdir(real(d))                       # only if nothing is in it
+            except OSError:
+                pass
+        if os.path.lexists(PREFIX + APP + "/made-dirs"):
+            os.unlink(PREFIX + APP + "/made-dirs")
 
 
 def conf(pairs):
@@ -341,9 +409,12 @@ EOF
 
 # ---- the root part: these run under sudo, from the text of the running script, never from a file the user can change ----
 
+# Reloads are enough, nothing is restarted: dbus-broker reads new files on a reload, and polkitd's SIGHUP handler reads
+# every actions folder again, also one that did not exist when it started (polkit 127: on_sighup in polkitd.c calls
+# polkit_backend_action_pool_reload, https://github.com/polkit-org/polkit/tree/127/src/polkitbackend).
 reload_services() {
     systemctl daemon-reload || { warn "daemon-reload failed"; return 1; }
-    systemctl reload dbus.service || warn "could not reload dbus"
+    systemctl reload dbus-broker.service 2>/dev/null || systemctl reload dbus.service || warn "could not reload dbus"
     ! systemctl is-active --quiet polkit.service || systemctl reload polkit.service || warn "could not reload polkit"
 }
 
@@ -356,7 +427,8 @@ root_install() {
     mkdir -p "$app" || die "cannot create $app"
     rm -rf "${app:?}"/.stage.??????
     stage=$(mktemp -d "$app/.stage.XXXXXX") || die "mktemp failed"
-    cp -- "$pkg" "$stage/pkg.tar.gz" || die "cannot copy the release file"
+    [ -f "$pkg" ] && [ ! -L "$pkg" ] || die "the release file is not a regular file"
+    head -c 67108864 <"$pkg" >"$stage/pkg.tar.gz" || die "cannot copy the release file"
     engine install root "$stage/pkg.tar.gz" "$sum" || rc=$?
     rm -rf "${stage:?}"
     [ "$rc" != 99 ] || return 99
@@ -380,11 +452,24 @@ root_install() {
     [ "$rc" = 0 ] || return 4
 }
 
+# Norn's files in /etc, for when the list of installed files is gone.
+leftovers() {
+    local f
+    for f in "$RP"/etc/systemd/system/norn@.service "$RP"/etc/systemd/system/norn-control.service \
+             "$RP"/etc/dbus-1/system.d/io.github.marthofdoom.norn.* "$RP"/etc/dbus-1/system-services/io.github.marthofdoom.norn.* \
+             "$RP"/etc/polkit-1/actions/io.github.marthofdoom.norn.* "$RP"/etc/atomic-update.conf.d/norn.conf "$RP"/etc/norn.conf; do
+        grep -qs "$MARK" "$f" && echo "$f"
+    done
+}
+
 # root_uninstall UID
 root_uninstall() {
     local uid=$1 app=$RP/var/lib/norn-app u rc=0
     [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" != 0 ] || die "bad user id"
-    [ -f "$app/installed" ] || { note "no system files of Norn are recorded"; return 0; }
+    if [ ! -f "$app/installed" ]; then
+        [ -n "$(leftovers)" ] || { note "no system files of Norn are recorded"; return 0; }
+        warn "the list of installed files ($app/installed) is gone; removing Norn's known files in /etc"
+    fi
     for u in $( { systemctl list-units --all --plain --no-legend "norn@*.service" | grep -oE 'norn@[0-9]+\.service'
                   echo "norn@$uid.service"; } 2>/dev/null | sort -u); do
         systemctl disable --now "$u" 2>/dev/null
@@ -402,7 +487,7 @@ as_root() {      # as_root FUNCTION ARGS...
     local head='set -uo pipefail; RP=${ROOT_PREFIX:-}; if [ "$EUID" = 0 ]; then RP=; PATH=/usr/bin:/bin; fi; cd /'
     sudo /bin/bash -p -c "$head
 $(declare -p ENGINE MARK)
-$(declare -f warn note die stop_at engine reload_services root_install root_uninstall)
+$(declare -f warn note die stop_at engine reload_services root_install leftovers root_uninstall)
 \"\$@\"" norn-root "$@"
 }
 
@@ -423,22 +508,27 @@ check_system() {
     done
 }
 
-# Another Norn installation: its files at places this installer never uses, or that this installer did not record.
-check_others() {
-    local f found=()
+# Another Norn installation: its files at places this installer never uses.
+other_installation() {
+    local f
     for f in "$RP/usr/local/sbin/norn" "$RP/usr/local/libexec/norn-control" "$RP/usr/lib/systemd/system/norn@.service" \
              "$HOME/.local/lib/norn/norn-watch.py"; do
-        { [ -e "$f" ] || [ -L "$f" ]; } && found+=("$f")
+        { [ -e "$f" ] || [ -L "$f" ]; } && echo "$f"
     done
-    [ ${#found[@]} -eq 0 ] && return 0
+}
+
+check_others() {
+    local found
+    found=$(other_installation)
+    [ -n "$found" ] || return 0
     echo "error: another Norn installation is in the way:" >&2
-    printf '  %s\n' "${found[@]}" >&2
+    echo "$found" | sed 's/^/  /' >&2
     die "remove it first (install.sh uninstall, or the package). Nothing was changed."
 }
 
-check_space() {
+check_space() {   # check_space WANT-PROTON
     local need=$HOME_NEED_MB var home
-    if [ -z "$NO_PROTON" ] && [ ! -e "$HOME/.local/share/Steam/compatibilitytools.d/$PROTON_NAME" ]; then
+    if [ -n "$1" ] && [ ! -e "$HOME/.local/share/Steam/compatibilitytools.d/$PROTON_NAME" ]; then
         need=$((need + PROTON_NEED_MB))
     fi
     var=$(free_mb "$RP/var"); home=$(free_mb "$HOME")
@@ -501,31 +591,82 @@ busy() {
     echo "$s"
 }
 
-gaming_mode() { systemctl --user is-active --quiet steam-launcher.service; }
+# Gaming Mode runs Steam as this user service; gamescope-session.target "upholds" it, so systemd starts it again right
+# after a plain stop. It is masked until the change is made. SteamOS "repairs" Steam after three sessions in a row shorter
+# than a minute, so it is stopped at most once per run and never within a minute of its start.
+unit_state() { systemctl --user show -p ActiveState --value steam-launcher.service 2>/dev/null; }
+gaming_mode() { case $(unit_state) in active|activating|reloading|deactivating) return 0 ;; *) return 1 ;; esac; }
+
+unmask_steam() {
+    if systemctl --user unmask --runtime steam-launcher.service; then rm -f "$MASKED"
+    else warn "could not unmask Steam: run  systemctl --user unmask --runtime steam-launcher.service"; fi
+}
+
+# A run that was killed may have left Steam masked.
+clear_leftover_mask() {
+    local pid
+    [ -f "$MASKED" ] || return 0
+    pid=$(cat "$MASKED")
+    [ -n "$pid" ] && [ "$pid" != $$ ] && kill -0 "$pid" 2>/dev/null && return 0          # another run is at work
+    unmask_steam
+    ! systemctl --user is-active --quiet gamescope-session.target || systemctl --user start steam-launcher.service \
+        || warn "could not start Steam"
+}
 
 restart_steam() {
     [ -n "$STEAM_STOPPED" ] || return 0
-    systemctl --user start steam-launcher.service || warn "could not start Steam: run  systemctl --user start steam-launcher.service"
     STEAM_STOPPED=
-    note "Steam was started again"
+    unmask_steam
+    if systemctl --user start steam-launcher.service; then note "Steam was started again"
+    else
+        STEAM_FAILED=1
+        warn "Steam could NOT be started again: run  systemctl --user start steam-launcher.service"
+        return 1
+    fi
+}
+
+wait_session_age() {
+    local since age
+    since=$(systemctl --user show -p ActiveEnterTimestampMonotonic --value steam-launcher.service)
+    # the same clock as systemd's: /proc/uptime also counts the time the Deck slept
+    age=$(python3 -I -c 'import sys, time
+print(int(time.monotonic() - int(sys.argv[1]) / 1e6))' "$since" 2>/dev/null) || age=0
+    [ "$age" -ge 65 ] && return 0
+    note "Steam started less than a minute ago; waiting before it is stopped"
+    sleep $((65 - age))
+}
+
+stop_steam() {
+    STEAM_USED=1
+    STEAM_STOPPED=1                                   # before the mask: every way out undoes it
+    mkdir -p "$(dirname "$MASKED")" && echo $$ >"$MASKED" || return 1
+    systemctl --user mask --runtime steam-launcher.service || return 1
+    stop_at steam-masked
+    systemctl --user stop steam-launcher.service
 }
 
 # with_steam_closed COMMAND...: run it while Steam is closed, stopping Steam in Gaming Mode. A running game is never stopped.
 with_steam_closed() {
     local state rc=0 i a
     state=$(proton_py busy) || return 1
-    if [ "$state" = steam ] && gaming_mode; then
+    if [ "$state" != game ] && gaming_mode; then
+        [ -z "$STEAM_USED" ] || { warn "Steam was already stopped once; run this again in a few minutes"; return 1; }
         if [ -z "$STEAM_OK" ]; then
             ask "Steam is running in Gaming Mode. Stop it, make the change and start it again? [Y/n]" y || return 1
         fi
-        STEAM_STOPPED=1
-        systemctl --user stop steam-launcher.service || { warn "could not stop Steam"; restart_steam; return 1; }
+        wait_session_age
+        [ "$(proton_py busy)" != game ] || { warn "a game is running; quit it first. It was not touched."; return 1; }
+        stop_steam || { warn "could not stop Steam"; restart_steam; return 1; }
         stop_at steam-stopped
-        for ((i = 0; i < 30; i++)); do [ "$(proton_py busy)" = steam ] || break; sleep 1; done
+        for ((i = 0; i < 90; i++)); do                # the service may take 60 s to stop
+            [ "$(proton_py busy)" = steam ] || gaming_mode || break
+            sleep 1
+        done
         state=$(proton_py busy)
+        ! gaming_mode || state=steam
     else
         while [ "$state" = steam ]; do
-            [ -n "$HAVE_TTY" ] || break
+            [ -n "$HAVE_TTY" ] && [ -z "$YES" ] || break
             printf 'Quit Steam completely (Steam menu, Exit), then press Enter (s skips this step): ' >&2
             read -r a <&3 || break
             [ "$a" != s ] || break
@@ -549,13 +690,20 @@ work_dir() {
     mkdir -p "$cache" && WORK=$(mktemp -d "$cache/norn-deck.XXXXXX") || die "cannot make a temporary directory in $cache"
 }
 
-fetch() {        # fetch URL FILE
-    curl -fsSL --proto '=https' --retry 2 -o "$2" "$1" || { warn "download failed: $1"; return 1; }
+fetch() {        # fetch URL FILE [progress]
+    local show=-sS
+    [ -z "${3:-}" ] || show=--progress-bar
+    curl -fL "$show" "${CURL_OPTS[@]}" -o "$2" "$1" || { warn "download failed: $1"; return 1; }
 }
 
-verify() {       # verify PROGRAM FILE SUMS NAME: FILE has the checksum SUMS lists for NAME. Prints it.
+fetch_text() {   # fetch_text URL: print it
+    curl -fsSL "${CURL_OPTS[@]}" "$1" || { warn "download failed: $1"; return 1; }
+}
+
+verify() {       # verify PROGRAM FILE SUMS-TEXT NAME: FILE has the checksum SUMS-TEXT lists for NAME. Prints it.
     local want got
-    want=$(awk -v n="$4" '$2 == n || $2 == "*" n {print $1; exit}' "$3")
+    [ -f "$2" ] && [ ! -L "$2" ] || die "$4 is not a regular file"
+    want=$(awk -v n="$4" '$2 == n || $2 == "*" n {print $1; exit}' <<<"$3")
     got=$("$1" "$2" | awk '{print $1}')
     [ -n "$want" ] && [ "$want" = "$got" ] || die "the checksum of $4 does not match; nothing was installed from it"
     echo "$got"
@@ -563,10 +711,11 @@ verify() {       # verify PROGRAM FILE SUMS NAME: FILE has the checksum SUMS lis
 
 # get_release VERSION NAME: download NAME of that release and check it against the release's SHA256SUMS.
 get_release() {
-    local url=https://github.com/$REPO/releases/download/v$1
+    local url=https://github.com/$REPO/releases/download/v$1 sums
     work_dir
-    fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS" && fetch "$url/$2" "$WORK/$2" || exit 1
-    SUM=$(verify sha256sum "$WORK/$2" "$WORK/SHA256SUMS" "$2") || exit 1
+    sums=$(fetch_text "$url/SHA256SUMS") || exit 1        # kept in the shell, not in a file that could be changed
+    fetch "$url/$2" "$WORK/$2" || exit 1
+    SUM=$(verify sha256sum "$WORK/$2" "$sums" "$2") || exit 1
 }
 
 newest_version() {
@@ -587,7 +736,7 @@ print(max(found, key=lambda v: [int(x) for x in v.split(".")]))' "$WORK/releases
 # ---- Proton -------------------------------------------------------------------------------------
 
 proton_install() {
-    local steam=$HOME/.local/share/Steam dest url pkg=$PROTON_NAME.tar.gz sums=$PROTON_NAME.sha512sum free
+    local steam=$HOME/.local/share/Steam dest url pkg=$PROTON_NAME.tar.gz sums=$PROTON_NAME.sha512sum free list
     dest=$steam/compatibilitytools.d/$PROTON_NAME
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if [ -f "$dest/.$MARK" ]; then note "$PROTON_NAME is already installed"
@@ -604,8 +753,8 @@ proton_install() {
     [ "${free:-0}" -ge "$PROTON_NEED_MB" ] || { warn "not enough space for Proton: $((PROTON_NEED_MB - ${free:-0})) MB missing"; return 1; }
     work_dir
     note "downloading $PROTON_NAME"
-    fetch "$url/$sums" "$WORK/$sums" && fetch "$url/$pkg" "$WORK/$pkg" || return 1
-    (verify sha512sum "$WORK/$pkg" "$WORK/$sums" "$pkg") >/dev/null || return 1
+    list=$(fetch_text "$url/$sums") && fetch "$url/$pkg" "$WORK/$pkg" progress || return 1
+    (verify sha512sum "$WORK/$pkg" "$list" "$pkg") >/dev/null || return 1
     rm -rf "${steam:?}"/.norn-proton.??????                  # left by an interrupted run
     PROTON_TMP=$(mktemp -d "$steam/.norn-proton.XXXXXX") || { warn "mktemp failed"; return 1; }
     # Proton has links inside; none may be written through or point a hard link outside its folder
@@ -649,17 +798,18 @@ undo_default() {
     proton_py undo && save_answer proton "no $PROTON_NAME"
 }
 
-# Undo our default and remove the Proton builds we unpacked that no setting names any more.
-remove_proton() {
+# Remove the Proton builds we unpacked that no setting names any more, except the one called $1.
+prune_builds() {
     local d name
-    proton_py undo || return 1
     for d in "$HOME/.local/share/Steam/compatibilitytools.d"/*/; do
         d=${d%/}; name=${d##*/}
-        [ -f "$d/.$MARK" ] && [ ! -L "$d" ] || continue
+        [ "$name" != "${1:-}" ] && [ -f "$d/.$MARK" ] && [ ! -L "$d" ] || continue
         if proton_py used --name "$name"; then note "kept $d: a Steam setting still uses it"
         else rm -rf "${d:?}" && note "removed $d"; fi
     done
 }
+set_newer_default() { set_default && prune_builds "$PROTON_NAME"; }
+remove_proton() { proton_py undo && prune_builds; }
 
 # Is there anything of ours about Proton to undo?
 have_our_proton() {
@@ -677,29 +827,37 @@ proton_command() {
             check_system; check_tty
             [ -f "$LIB/norn_proton.py" ] || die "Norn is not installed"
             if [ -n "$DRY" ]; then note "would $1 Steam's default Proton, with Steam closed"; return 0; fi
-            if [ "$1" = default ]; then with_steam_closed set_default; else with_steam_closed undo_default; fi ;;
+            local rc=0
+            if [ "$1" = default ]; then with_steam_closed set_default; else with_steam_closed undo_default; fi || rc=1
+            [ -z "$STEAM_FAILED" ] || rc=1
+            return "$rc" ;;
     esac
 }
 
 # ---- install and uninstall ----------------------------------------------------------------------
 
 do_install() {
-    local q a key prev new=() settings=() make_default= asked_default= rc=0 state=
+    local q a key prev new=() settings=() make_default= asked_default= want_proton= skipped_default= rc=0 state=
     check_system
     prev=$(answer proton)
     [ -z "$UPDATE" ] || [ "$prev" != skip ] || NO_PROTON=1
     check_others
-    check_space
     check_tty
     check_sudo
 
     # every question before the first change
     if [ -z "$NO_PROTON" ]; then
         case $prev in
-            "yes "*) [ "$prev" = "yes $PROTON_NAME" ] || make_default=update ;;
+            "yes "*)
+                want_proton=1
+                # a newer build: follow it only while the default is still the one Norn set
+                if [ "$prev" != "yes $PROTON_NAME" ] && [ -f "$LIB/norn_proton.py" ]; then
+                    case $(proton_py status --name "$PROTON_NAME" --json) in *'"set_by_norn": true'*) make_default=update ;; esac
+                fi ;;
             "no "*) ;;
             *) asked_default=1
-               ! ask "Make $PROTON_NAME Steam's default Proton? Recommended for most games. [Y/n]" y || make_default=ask ;;
+               if ask "Make $PROTON_NAME Steam's default Proton? Recommended for most games (about 500 MB download). [Y/n]" y
+               then want_proton=1; make_default=ask; fi ;;
         esac
     fi
     for key in $SD_KEYS; do
@@ -718,15 +876,25 @@ do_install() {
         fi
         settings+=("$key=$a"); new+=("$key=$a")
     done
+    check_space "$want_proton"
+    # Desktop Mode: Steam has to be quit for the default. Ask now; the check before the change is only a fallback.
+    if [ -n "$make_default" ] && [ -z "$YES$DRY" ] && ! gaming_mode; then
+        while [ "$(busy)" = steam ]; do
+            printf 'Quit Steam completely (Steam menu, Exit), then press Enter (s leaves the default Proton as it is): ' >&2
+            read -r a <&3 || die "no answer; nothing was changed"
+            [ "$a" != s ] || { make_default=; skipped_default=1; break; }
+        done
+    fi
 
     echo
     echo "This will:"
     echo "  - install Norn $VERSION (system files in /var/lib/norn-app and /etc, with sudo; your files in ~/.local and ~/.config)"
     if [ -n "$NO_PROTON" ]; then echo "  - leave Proton alone"
+    elif [ -z "$want_proton" ]; then echo "  - not download Proton or change Steam's default (later: norn proton install)"
     else
         echo "  - download and install $PROTON_NAME, if it is not there yet"
         [ -z "$make_default" ] || echo "  - make it Steam's default Proton"
-        if [ -n "$make_default" ] && gaming_mode && [ "$(busy)" = steam ]; then
+        if [ -n "$make_default" ] && gaming_mode; then
             echo "    (Steam is stopped and started again for this; the screen goes blank for a moment)"; STEAM_OK=1
         fi
     fi
@@ -744,7 +912,7 @@ do_install() {
         note "would, as you:"
         engine install user "$pkg" "$SUM" --dry
         note "would enable and start your norn-watch.service"
-        [ -n "$NO_PROTON" ] || proton_install
+        [ -z "$want_proton" ] || proton_install
         [ -z "$make_default" ] || note "would make $PROTON_NAME Steam's default Proton (Steam closed; config.vdf backed up)"
         note "Dry run: nothing was changed."
         return 0
@@ -763,40 +931,47 @@ do_install() {
 
     engine install user "$pkg" "$SUM" || rc=1
     stop_at user-done
+    systemctl --user daemon-reload || { warn "daemon-reload failed"; rc=1; }
     if grep -qs "$MARK" "$HOME/.config/systemd/user/norn-watch.service"; then
-        systemctl --user daemon-reload && systemctl --user enable norn-watch.service \
+        systemctl --user enable norn-watch.service \
             && systemctl --user restart norn-watch.service || { warn "could not start norn-watch"; rc=1; }
     fi
 
     if [ -n "$NO_PROTON" ]; then
         save_answer proton skip
+    elif [ -z "$want_proton" ]; then
+        [ -z "$asked_default" ] || save_answer proton "no $PROTON_NAME"
     elif ! proton_install; then
         rc=1
     else
-        [ -z "$asked_default" ] || [ -n "$make_default" ] || save_answer proton "no $PROTON_NAME"
-        if [ "$make_default" = update ]; then
-            # a newer build: follow it only while the default is still the one Norn set
-            case $(proton_py status --name "$PROTON_NAME" --json) in *'"set_by_norn": true'*) ;; *) make_default= ;; esac
-        fi
         if [ -n "$make_default" ]; then
             case $(proton_py status --name "$PROTON_NAME" --json) in
                 *'"is_default": true'*) save_answer proton "yes $PROTON_NAME"; make_default= ;;
             esac
         fi
-        if [ -n "$make_default" ]; then
-            with_steam_closed set_default || { rc=1; warn "the default Proton was not set; later: $RP/var/lib/norn-app/deck-install.sh proton default"; }
-        fi
+        a=set_default
+        [ "$make_default" != update ] || a=set_newer_default
+        if [ -n "$make_default" ] && ! with_steam_closed "$a"; then rc=1; skipped_default=1; fi
+        [ -z "$skipped_default" ] || warn "the default Proton was not set; later: $RP/var/lib/norn-app/deck-install.sh proton default"
     fi
+    [ -z "$STEAM_FAILED" ] || rc=1
     if [ "$rc" = 0 ]; then note "Norn $VERSION is installed."
     else warn "finished with problems (see above); running the installer again is safe"; fi
     return "$rc"
 }
 
 do_uninstall() {
-    local rc=0 app=$RP/var/lib/norn-app
+    local rc=0 app=$RP/var/lib/norn-app builds
     check_system
     check_tty
     check_sudo
+    builds=$(compgen -G "$HOME/.local/share/Steam/compatibilitytools.d/*/.$MARK" | sed 's|/[^/]*$||')
+    if [ -n "$builds" ] && { [ -n "$NO_PROTON" ] || [ ! -f "$LIB/norn_proton.py" ]; }; then
+        if [ -n "$NO_PROTON" ]; then note "Proton stays (--no-proton):"
+        else warn "the part that undoes the Proton setup is gone, so Proton stays:"; fi
+        echo "$builds" | sed 's/^/  /'
+        note "To remove it: in Steam pick another default (Settings, Compatibility), then delete the folder."
+    fi
     if [ -z "$NO_PROTON" ] && [ -f "$LIB/norn_proton.py" ] && have_our_proton; then
         if [ -n "$DRY" ]; then
             note "would put Steam's previous default Proton back (if the setting is still Norn's) and remove unused builds Norn installed"
@@ -817,10 +992,11 @@ do_uninstall() {
     engine remove user || rc=1
     systemctl --user daemon-reload || rc=1
     stop_at user-removed-all
-    if [ -f "$app/installed" ]; then
+    if [ -f "$app/installed" ] || { [ -z "$(other_installation)" ] && [ -n "$(leftovers)" ]; }; then
         note "The next step uses sudo: it stops Norn's service and removes its system files."
         as_root root_uninstall "$(id -u)" || rc=1
     fi
+    [ -z "$STEAM_FAILED" ] || rc=1
     [ "$rc" != 0 ] || rm -f "$ANSWERS"
     note "Your own settings were kept: ~/.config/norn (companion list), ~/.local/share/norn (backups and records),"
     note "and /etc/norn.conf if you had edited it."
@@ -851,7 +1027,8 @@ cleanup() {
 
 main() {
     local cmd= sub= uninstall=
-    YES= DRY= NO_PROTON= NO_SD= JSON= VERSION= UPDATE= WORK= PROTON_TMP= STEAM_STOPPED= STEAM_OK= HAVE_TTY= SUM=
+    YES= DRY= NO_PROTON= NO_SD= JSON= VERSION= UPDATE= WORK= PROTON_TMP= HAVE_TTY= SUM=
+    STEAM_STOPPED= STEAM_USED= STEAM_FAILED= STEAM_OK=
     while [ $# -gt 0 ]; do
         case $1 in
             --yes) YES=1 ;;
@@ -880,6 +1057,8 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT TERM HUP
     exec </dev/null                    # nothing may eat the script when it comes through a pipe
+    MASKED=$HOME/.local/share/norn/deck-steam-masked
+    [ -n "$DRY" ] || clear_leftover_mask
     if [ -n "$uninstall" ]; then do_uninstall
     elif [ "$cmd" = proton ]; then proton_command "$sub"
     elif [ "$cmd" = update ]; then do_update

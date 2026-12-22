@@ -32,7 +32,7 @@ All are asked before the first change, then a summary and `Install now? [Y/n]`.
 
 | Question | `--yes` | Setting |
 |---|---|---|
-| Make GE-Proton11-19-merismus Steam's default Proton? | yes | the `"0"` entry of `CompatToolMapping` in `config.vdf` |
+| Make GE-Proton11-19-merismus Steam's default Proton? (about 500 MB download; "no" downloads nothing) | yes | the `"0"` entry of `CompatToolMapping` in `config.vdf` |
 | Read further ahead on the SD card? | yes | `SD_READAHEAD` in `/etc/norn.conf` |
 | Limit unsaved data on the SD card? | yes | `SD_WRITE_LIMIT` |
 | Preload SD card games into spare memory? Experimental. | no | `SD_PRELOAD` |
@@ -48,8 +48,13 @@ pass `--yes`; without it nothing is changed. `sudo` must then not need a passwor
 ## Steam
 
 Steam rewrites `config.vdf` when it closes, so the default is only changed while it is closed. In Gaming Mode the
-installer asks (the summary says so), stops `steam-launcher.service`, makes the change and starts it again, also when
-something fails. In Desktop Mode it asks you to quit Steam. While a game runs it changes nothing there.
+installer asks (the summary says so), masks and stops `steam-launcher.service` (the session would start it again at
+once otherwise), makes the change, unmasks and starts it, also when something fails. It stops Steam once at most, and
+waits until Steam has run for a minute. In Desktop Mode it asks you to quit Steam before `Install now?`; with `--yes` it
+does not ask, leaves the default and says how to set it later. While a game runs it changes nothing there.
+
+An update that brings a newer build follows it only while the default is still the one Norn set, and then removes older
+builds it installed that no Steam setting names.
 
 The entry is written as Steam writes it (name, empty `config`, priority `75`; per-game choices have `250`). Valve does
 not document this; see `src/norn_proton.py` for files it was taken from. The previous entry and a copy of `config.vdf`
@@ -63,10 +68,16 @@ are kept in `~/.local/share/norn/`.
 - Only files with a `norn-managed-file` line are replaced or removed. A file of yours in the way is reported and left.
 - An edited `/etc/norn.conf` is kept by updates and by uninstall.
 
-Every download is checked against the release's checksums before use. The system part copies the release file to a
-folder only root can write, checks it again there and installs from that copy.
+Every download is checked against the checksum file of its release before use. The running script keeps the expected
+checksum itself (not in a file), and the system part copies the release file to a folder only root can write and checks
+that copy before installing from it. This catches damaged or incomplete downloads and a file changed on disk in between.
+It does not protect against a tampered release, since the checksums come from the same place, nor against a program that
+already runs as you.
 
 ## Uninstalling
+
+If the list of installed files is gone, `--uninstall` removes Norn's known files in `/etc` and says so. With
+`--no-proton` the Proton build stays; the installer names its folder.
 
 `--uninstall` puts Steam's previous default Proton back (only if the setting is still Norn's), removes the Proton builds
 it unpacked unless a Steam setting still names one, stops the services and removes the installed files. Kept:

@@ -9,6 +9,7 @@ Valve does not document this; it is what Steam's own files hold, for example
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -61,6 +62,18 @@ def game_running(proc="/proc", uid=gp.UID):
         except OSError:
             return True
     return False
+
+
+def unit_state():
+    """ActiveState of Gaming Mode's Steam service; "unknown" when it cannot be told."""
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "--value", "steam-launcher.service"],
+                           capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return "inactive"                      # no systemd: there is no such service
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 
 # ---- the entry ------------------------------------------------------------------------------
@@ -150,6 +163,12 @@ class Proton:
         self.record = os.path.join(self.files.state, "proton-default.json")
         self.config = config_file(self.home)
 
+    def require_closed(self):
+        """No Steam process, and the service that would start one is not running."""
+        self.files.require_closed()
+        if unit_state() not in ("inactive", "failed"):
+            raise so.Refused("Steam's service (steam-launcher) is not stopped")
+
     def saved(self):
         """{"applied": [values we wrote], "previous": text or None, "created": bool}, or None."""
         try:
@@ -177,7 +196,7 @@ class Proton:
         backup = self.files.backup(self.config, old)
 
         def check():
-            self.files.require_closed()
+            self.require_closed()
             if self.files.read(self.config) != old:
                 raise so.Refused("the file changed while it was being edited")
         self.files.write_atomic(self.config, new, os.stat(self.config).st_mode & 0o7777, check)
@@ -189,7 +208,7 @@ class Proton:
         """Make the tool in folder name the default. Returns False when it already is."""
         if not os.path.isfile(os.path.join(tool_dir(self.home, name), "compatibilitytool.vdf")):
             raise so.Refused("%s is not installed in Steam's compatibilitytools.d" % name)
-        self.files.require_closed()
+        self.require_closed()
         want = {"name": tool_name(self.home, name), "config": "", "priority": PRIORITY}
         data, cur = self.current()
         if cur and cur["name"] == want["name"]:
@@ -211,7 +230,7 @@ class Proton:
         rec = self.saved()
         if rec is None:
             return "Norn did not change Steam's default Proton"
-        self.files.require_closed()
+        self.require_closed()
         data, cur = self.current()
         if cur not in rec["applied"]:
             os.unlink(self.record)

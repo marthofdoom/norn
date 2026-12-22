@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 import _path
@@ -25,6 +26,7 @@ FILES = [("root/norn", "/var/lib/norn-app/norn", "755", "root"),
          ("root/control.conf", "/etc/dbus-1/system.d/io.github.marthofdoom.norn.Control.conf", "644", "root"),
          ("root/atomic.conf", "/etc/atomic-update.conf.d/norn.conf", "644", "root"),
          ("root/norn.conf", "/etc/norn.conf", "644", "root"),
+         ("root/norn.policy", "/etc/polkit-1/actions/io.github.marthofdoom.norn.policy", "644", "root"),
          ("user/norn-run", "~/.local/bin/norn-run", "755", "user"),
          ("user/norn-watch.service", "~/.config/systemd/user/norn-watch.service", "644", "user"),
          ("user/dropin.conf", "~/.config/systemd/user/gaming.slice.d/50-norn.conf", "644", "user")]
@@ -93,44 +95,54 @@ def build_releases(www):
     return repo
 
 
-def build_proton(www):
-    d = "%s/%s" % (www, PROTON)
+def build_proton(www, name=PROTON):
+    d = "%s/%s" % (www, name)
     os.makedirs(d)
-    with tarfile.open("%s/%s.tar.gz" % (d, PROTON), "w:gz") as t:
+    PROTON_ = name
+    with tarfile.open("%s/%s.tar.gz" % (d, name), "w:gz") as t:
         def add(name, data=b"", **kw):
             m = tarfile.TarInfo(name)
             m.size, m.mode = len(data), 0o755
             for k, v in kw.items():
                 setattr(m, k, v)
             t.addfile(m, io.BytesIO(data))
-        add(PROTON, type=tarfile.DIRTYPE)
-        add(PROTON + "/compatibilitytool.vdf",
-            ('"compatibilitytools" { "compat_tools" { "%s" { "install_path" "." } } }' % PROTON).encode())
-        add(PROTON + "/proton", b"#!/bin/sh\n")
-        add(PROTON + "/link", type=tarfile.SYMTYPE, linkname="proton")
-    spit("%s/%s.sha512sum" % (d, PROTON),
-         "%s  %s.tar.gz\n" % (hashlib.sha512(slurp("%s/%s.tar.gz" % (d, PROTON), "rb")).hexdigest(), PROTON))
+        add(PROTON_, type=tarfile.DIRTYPE)
+        add(PROTON_ + "/compatibilitytool.vdf",
+            ('"compatibilitytools" { "compat_tools" { "%s" { "install_path" "." } } }' % PROTON_).encode())
+        add(PROTON_ + "/proton", b"#!/bin/sh\n")
+        add(PROTON_ + "/link", type=tarfile.SYMTYPE, linkname="proton")
+    spit("%s/%s.sha512sum" % (d, PROTON_),
+         "%s  %s.tar.gz\n" % (hashlib.sha512(slurp("%s/%s.tar.gz" % (d, PROTON_), "rb")).hexdigest(), PROTON_))
 
 
 STUBS = {
-    "sudo": '''if [ "$1" = -n ]; then [ -e "$T/needpw" ] && exit 1; exit 0; fi
+    "sudo": """if [ "$1" = -n ]; then [ -e "$T/needpw" ] && exit 1; exit 0; fi
 [ -e "$T/sudofail" ] && exit 1
-exec "$@"''',
-    "systemctl": '''case "$*" in
-"--user is-active --quiet steam-launcher.service") [ -e "$T/gaming" ]; exit ;;
-"--user stop steam-launcher.service") rm -rf "$T/proc/100" ;;
-"--user start steam-launcher.service") mkdir -p "$T/proc/100"; echo steam > "$T/proc/100/comm" ;;
+exec "$@\"""",
+    # Gaming Mode's Steam: active while $T/gaming and its process exist. The session "upholds" it: a stop without a mask
+    # starts it again at once.
+    "systemctl": """up() { mkdir -p "$T/proc/100"; echo steam > "$T/proc/100/comm"; }
+case "$*" in
+"--user is-active --quiet gamescope-session.target") [ -e "$T/gaming" ]; exit ;;
+*"-p ActiveState "*) if [ -e "$T/gaming" ] && [ -e "$T/proc/100" ]; then echo active; else echo inactive; fi ;;
+*"-p ActiveEnterTimestampMonotonic "*) echo "${ENTER_US:-0}" ;;
+"--user mask --runtime steam-launcher.service") : > "$T/masked" ;;
+"--user unmask --runtime steam-launcher.service") rm -f "$T/masked" ;;
+"--user stop steam-launcher.service") rm -rf "$T/proc/100"; [ -e "$T/masked" ] || up ;;
+"--user start steam-launcher.service") [ -e "$T/masked" ] || [ -e "$T/startfail" ] && exit 1; up ;;
 esac
-exit 0''',
-    "curl": '''out=; while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
+exit 0""",
+    "curl": """out=; while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
 case $1 in
 https://api.github.com/*) f=releases.json ;;
 https://github.com/*/releases/download/*) f=${1#*/releases/download/} ;;
 *) exit 2 ;;
 esac
-cp "$T/www/$f" "$out"''',
+if [ -n "$out" ]; then cp "$T/www/$f" "$out"; else cat "$T/www/$f"; fi || exit
+[ -z "$out" ] || [ ! -e "$T/curlhook" ] || . "$T/curlhook\"""",
     "df": 'echo head; case "$2" in */var) a=${VAR_KB:-9000000} ;; *) a=${HOME_KB:-90000000} ;; esac; echo "x 1 1 $a 1% /"',
-    "passwd": 'echo "deck ${PW_STATE:-P} 2026-01-01"',
+    "passwd": 'echo "deck ${PW_STATE:-P} 2023-11-17 0 99999 7 -1"',
+    "sleep": ":",
 }
 
 
@@ -233,7 +245,7 @@ class Install(Base):
         self.assertIn("# mine\nCORE_SPLIT=off", self.conf())
         self.assertEqual(os.readlink(self.steam + "/compatibilitytools.d/%s/link" % PROTON), "proton")
         self.assertIn(('"name"\t\t"%s"' % PROTON).encode(), slurp(self.vdf, "rb"))
-        self.assertIn('Make %s Steam\'s default Proton? Recommended for most games. [Y/n]' % PROTON, r.stdout)
+        self.assertIn('Make %s Steam\'s default Proton? Recommended for most games (about 500 MB download). [Y/n]' % PROTON, r.stdout)
         self.assertEqual(self.leftovers(), [])
         config, again = slurp(self.vdf, "rb"), self.ok("--yes")
         self.assertNotIn("default Proton?", again.stdout)
@@ -272,7 +284,7 @@ class Install(Base):
 
     def test_every_interruption_point_is_repaired_by_a_rerun(self):
         for point in ("downloaded", "root-record", "root-file", "root-files", "root-conf", "root-done", "user-record",
-                      "user-file", "user-files", "user-done", "proton-unpacked", "steam-stopped"):
+                      "user-file", "user-files", "user-done", "proton-unpacked", "steam-masked", "steam-stopped"):
             with self.subTest(point):
                 if point != "downloaded":
                     self.tearDown()
@@ -283,6 +295,7 @@ class Install(Base):
                 self.assertNotEqual(r.returncode, 0, point)
                 self.assertEqual(self.leftovers(), [], point)
                 self.assertTrue(os.path.exists(self.t + "/proc/100"), "Steam left stopped after " + point)
+                self.assertFalse(os.path.exists(self.t + "/masked"), "Steam left masked after " + point)
                 self.ok("--yes")
                 self.assert_installed()
                 self.assertIn(PROTON.encode(), slurp(self.vdf, "rb"))
@@ -294,7 +307,8 @@ class Install(Base):
         for point in ("root-file", "user-file"):
             self.run_script("--yes", "--no-proton", NORN_STOP_AT=point)
             self.ok("--uninstall", "--yes")
-            self.assertEqual([f for f in self.state() if "norn" in f and "/.local/share/norn/" not in f], [], point)
+            left = [os.path.relpath(f, self.t) for f in self.state()]
+            self.assertEqual([f for f in left if "norn" in f and "/.local/share/norn/" not in f], [], point)
 
     def test_update_takes_the_newest_release_and_keeps_answers(self):
         self.ok(answers="n\nn\ny\ny\ny\n")
@@ -495,6 +509,198 @@ class Proton(Base):
         self.assertEqual(slurp(self.vdf, "rb"), VDF)
         self.assertNotIn("stop steam-launcher", self.log())
         self.assert_installed()
+
+
+REAL_DESTINATIONS = [
+    "/var/lib/norn-app/norn", "/var/lib/norn-app/norn-watch.py", "/var/lib/norn-app/norn_cli.py",
+    "/etc/systemd/system/norn@.service", "/etc/systemd/system/norn-control.service",
+    "/etc/dbus-1/system.d/io.github.marthofdoom.norn.Control.conf",
+    "/etc/dbus-1/system-services/io.github.marthofdoom.norn.Control.service",
+    "/etc/polkit-1/actions/io.github.marthofdoom.norn.policy", "/etc/polkit-1/rules.d/io.github.marthofdoom.norn.rules",
+    "/etc/norn.conf", "/etc/atomic-update.conf.d/norn.conf", "~/.config/systemd/user/norn-watch.service",
+    "~/.local/bin/norn", "~/.local/bin/norn-run"]
+
+
+class Review(Base):
+    def craft(self, lines, ver=VERSION):
+        """A release with these (destination, contents) files."""
+        d = "%s/www/v%s/" % (self.t, ver)
+        name = "norn-deck-%s.tar.gz" % ver
+        files = {"src/" + m: "# " + MARK for m in ("norn_common.py", "norn_steamopts.py", "norn_proton.py")}
+        for m in ("norn_common.py", "norn_steamopts.py", "norn_proton.py"):
+            files["src/" + m] = slurp(os.path.join(_path.ROOT, "src", m))
+        files["deck/deck-install.sh"] = slurp(SCRIPT)
+        manifest = ""
+        for i, dest in enumerate(lines):
+            files["f%d" % i] = "# %s\n" % MARK
+            manifest += "f%d\t%s\t0644\t%s\n" % (i, dest, "user" if dest.startswith("~") else "root")
+        files["deck/MANIFEST"] = manifest
+        with tarfile.open(d + name, "w:gz") as t:
+            for n, text in files.items():
+                m = tarfile.TarInfo(n)
+                data = text.encode()
+                m.size = len(data)
+                t.addfile(m, io.BytesIO(data))
+        spit(d + "SHA256SUMS", "%s  %s\n" % (hashlib.sha256(slurp(d + name, "rb")).hexdigest(), name))
+
+    def test_the_real_destinations_are_accepted(self):
+        dests = list(REAL_DESTINATIONS)
+        real = os.path.join(_path.ROOT, "deck", "MANIFEST")
+        if os.path.exists(real):
+            dests += [x.split("\t")[1] for x in slurp(real).splitlines() if x.count("\t") == 3 and x[0] != "#"]
+        self.craft(sorted(set(dests)))
+        self.ok("--yes", "--no-proton")
+
+    def test_other_names_in_shared_folders_are_refused(self):
+        for dest in ("/etc/dbus-1/system.d/evil.conf", "/etc/dbus-1/system-services/org.x.service",
+                     "/etc/polkit-1/rules.d/00-all.rules", "/etc/polkit-1/localauthority/io.github.marthofdoom.norn.pkla"):
+            with self.subTest(dest):
+                self.craft([dest])
+                self.assertIn("not allowed", self.run_script("--yes", "--no-proton").stderr)
+
+    def test_made_folders_are_removed_and_existing_ones_keep_their_mode(self):
+        os.makedirs(self.p("/etc/dbus-1"))
+        os.chmod(self.p("/etc/dbus-1"), 0o700)
+        self.ok("--yes", "--no-proton")
+        for d in ("/etc/polkit-1", "/etc/polkit-1/actions", "/etc/dbus-1/system.d"):
+            self.assertEqual(os.stat(self.p(d)).st_mode & 0o7777, 0o755, d)
+        self.ok("--uninstall", "--yes")
+        self.assertFalse(os.path.exists(self.p("/etc/polkit-1")))
+        self.assertFalse(os.path.exists(self.p("/etc/dbus-1/system.d")))
+        self.assertEqual(os.stat(self.p("/etc/dbus-1")).st_mode & 0o7777, 0o700)
+
+    def test_steam_stays_stopped_until_the_change_is_made(self):
+        self.process(100, "steam")
+        spit(self.t + "/gaming", "")
+        self.ok("--yes", ENTER_US=str(int((time.monotonic() - 10) * 1e6)))     # started 10 s ago
+        log = self.log()
+        self.assertRegex(log, r"sleep 5[0-5]\n")
+        order = [log.index("sleep 5"), log.index("--user mask --runtime"), log.index("--user stop steam"),
+                 log.index("--user unmask --runtime"), log.index("--user start steam")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(log.count("--user stop steam"), 1)
+        self.assertIn(PROTON.encode(), slurp(self.vdf, "rb"))
+        self.assertFalse(os.path.exists(self.t + "/masked"))
+
+    def test_a_leftover_mask_is_cleared(self):
+        spit(self.h(".local/share/norn/deck-steam-masked"), "999999999\n")
+        spit(self.t + "/masked", "")
+        spit(self.t + "/gaming", "")
+        self.run_script("proton", "status")
+        self.assertFalse(os.path.exists(self.t + "/masked"))
+        self.assertIn("--user start steam-launcher", self.log())
+
+    def test_a_failed_start_is_not_called_success(self):
+        self.process(100, "steam")
+        spit(self.t + "/gaming", "")
+        spit(self.t + "/startfail", "")
+        r = self.run_script("--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could NOT be started", r.stderr)
+        self.assertNotIn("Steam was started again", r.stdout)
+
+    def test_config_is_not_written_while_the_service_runs(self):
+        import norn_proton as np
+        spit(self.steam + "/compatibilitytools.d/T/compatibilitytool.vdf", "")
+        p = np.Proton(self.home, proc=self.t + "/proc")
+        real = np.unit_state
+        self.addCleanup(setattr, np, "unit_state", real)
+        for states in (["active"], ["inactive", "activating"]):       # at the start; just before the rename
+            answers = list(states)
+            np.unit_state = lambda: answers.pop(0) if len(answers) > 1 else answers[0]
+            with self.assertRaises(np.so.Refused):
+                p.set_default("T")
+            self.assertEqual(slurp(self.vdf, "rb"), VDF)
+
+    def test_desktop_steam_is_asked_for_before_install_now_and_never_with_yes(self):
+        self.process(100, "steam")
+        r = self.ok(answers="y\nn\nn\nn\ns\ny\n")
+        self.assertLess(r.stderr.index("Quit Steam"), r.stderr.index("Install now?"))
+        self.assertEqual(r.stderr.count("Quit Steam"), 1)
+        r = self.run_script("--yes", "--version", VERSION, answers="\n\n")
+        self.assertNotIn("Quit Steam", r.stderr)
+
+    def test_yes_in_desktop_mode_finishes_without_prompting(self):
+        self.process(100, "steam")
+        r = self.run_script("--yes", answers="s\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Quit Steam", r.stderr)
+        self.assertIn("proton default", r.stderr)
+        self.assert_installed()
+
+    def test_a_checksum_file_changed_on_disk_is_not_believed(self):
+        evil = "%s/evil.tar.gz" % self.t
+        spit(evil, b"not the release")
+        spit(self.t + "/curlhook", 'case $out in *norn-deck-*) cp "$T/evil.tar.gz" "$out"; '
+             '(cd "$(dirname "$out")" && sha256sum "$(basename "$out")" > SHA256SUMS) ;; esac\n')
+        r = self.run_script("--yes", "--no-proton")
+        self.assertIn("checksum", r.stderr)
+        self.assertNotIn("sudo /bin/bash", self.log())
+
+    def test_a_download_that_is_a_link_is_refused(self):
+        spit(self.t + "/curlhook", 'case $out in *norn-deck-*) mv "$out" "$T/real"; ln -s "$T/real" "$out" ;; esac\n')
+        r = self.run_script("--yes", "--no-proton")
+        self.assertIn("not a regular file", r.stderr)
+        self.assertNotIn("sudo /bin/bash", self.log())
+
+    def test_uninstall_without_the_list_of_files(self):
+        self.ok("--yes", "--no-proton")
+        shutil.rmtree(self.p("/var/lib/norn-app"))
+        spit(self.t + "/log", "")
+        r = self.ok("--uninstall", "--yes")
+        self.assertIn("is gone", r.stderr)
+        for d in ("/etc/systemd/system/norn@.service", "/etc/systemd/system/norn-control.service",
+                  "/etc/polkit-1/actions/io.github.marthofdoom.norn.policy"):
+            self.assertFalse(os.path.exists(self.p(d)), d)
+        self.assertTrue(os.path.exists(self.p("/etc/norn.conf")))
+        self.assertIn("systemctl disable --now norn@%d.service" % os.getuid(), self.log())
+        self.assertIn("systemctl disable --now norn-control.service", self.log())
+
+    def test_units_no_longer_shipped_are_disabled_first(self):
+        self.ok("--yes", "--no-proton")
+        spit(self.p("/etc/systemd/system/multi-user.target.wants/norn@1234.service"), "")
+        spit(self.t + "/log", "")
+        self.craft(["/var/lib/norn-app/norn"])
+        self.run_script("--yes", "--no-proton")        # exits 1: this release has no norn@ unit to start
+        for call in ("systemctl disable --now norn-control.service", "systemctl disable --now norn@1234.service",
+                     "systemctl --user disable --now norn-watch.service"):
+            self.assertIn(call, self.log())
+        self.assertFalse(os.path.exists(self.p("/etc/systemd/system/norn-control.service")))
+
+    def test_uninstall_says_when_proton_stays(self):
+        self.ok("--yes")
+        r = self.ok("--uninstall", "--yes", "--no-proton")
+        self.assertIn("Proton stays (--no-proton)", r.stdout)
+        self.assertIn(PROTON, r.stdout)
+        r = self.ok("--uninstall", "--yes")
+        self.assertIn("so Proton stays", r.stderr)
+
+    def test_answering_no_downloads_no_proton_and_update_does_not_either(self):
+        r = self.ok(answers="n\nn\nn\nn\ny\n")
+        self.assertIn("(about 500 MB download). [Y/n]", r.stderr)
+        self.assertIn("norn proton install", r.stdout)
+        self.ok("update", "--yes")
+        self.assertFalse(os.path.exists(self.steam + "/compatibilitytools.d"))
+        self.assertNotIn(PROTON + ".tar.gz", self.log())
+
+    def test_an_update_removes_older_unused_builds(self):
+        self.ok("--yes")
+        tools = self.steam + "/compatibilitytools.d/"
+        for name in ("old-used", "old-unused"):
+            spit(tools + name + "/." + MARK, MARK)
+        spit(self.vdf, slurp(self.vdf, "rb").replace(b"proton_8", b"old-used"))
+        build_proton(self.t + "/www", "NEW-1")
+        newer = slurp(SCRIPT).replace('PROTON_NAME="%s"' % PROTON, 'PROTON_NAME="NEW-1"')
+        self.ok("--yes", text=newer)
+        self.assertIn(b"NEW-1", slurp(self.vdf, "rb"))
+        self.assertEqual(sorted(os.listdir(tools)), ["NEW-1", "old-used"])
+
+    def test_curl_limits_and_progress(self):
+        self.ok("--yes")
+        calls = [x for x in self.log().splitlines() if x.startswith("curl ")]
+        for c in calls:
+            self.assertIn("--connect-timeout 20 --speed-limit 1000 --speed-time 60", c)
+        self.assertEqual(sum("--progress-bar" in c for c in calls), 1)
 
 
 class Build(Base):
