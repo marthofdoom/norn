@@ -765,6 +765,37 @@ class Review(Base):
         self.assertEqual(sum("--progress-bar" in c for c in calls), 1)
 
 
+class OwnProton(Base):
+    """Installed games that do not follow the default are listed, never changed."""
+
+    def games(self):
+        spit(self.steam + "/steamapps/appmanifest_10.acf", '"AppState"\n{\n "appid" "10"\n "name" "Ten"\n}\n')
+        entries = b""
+        for app, tool in (("20", "proton_7"), ("3000000001", "proton_9"), ("3000000002", ""), ("30", "")):
+            entries += ('\t\t\t\t\t"%s"\r\n\t\t\t\t\t{\r\n\t\t\t\t\t\t"name"\t\t"%s"\r\n\t\t\t\t\t}\r\n'
+                        % (app, tool)).encode()
+        end = b'\t\t\t\t}\r\n\t\t\t\t"Other"'
+        spit(self.vdf, VDF.replace(end, entries + end))
+        return slurp(self.vdf, "rb")
+
+    def test_in_the_summary_and_in_proton_status(self):
+        self.games()
+        r = self.ok("--yes")
+        self.assertIn("which do not follow the default (not changed):\n  Ten: proton_8\n"
+                      "Non-Steam entries with their own Proton setting: 1\n", r.stdout)
+        self.assertNotIn("proton_7", r.stdout)                  # not installed
+        self.assertIn(b"proton_8", slurp(self.vdf, "rb"))
+        copy = slurp(self.p("/var/lib/norn-app/deck-install.sh"))
+        self.assertIn("Ten: proton_8", self.ok("proton", "status", text=copy).stdout)
+        s = json.loads(self.ok("proton", "status", "--json", text=copy).stdout)
+        self.assertEqual((s["own_games"], s["own_non_steam"]),
+                         ([{"appid": "10", "name": "Ten", "proton": "proton_8"}], 1))
+
+    def test_nothing_to_list(self):
+        r = self.ok("--yes")
+        self.assertNotIn("own Proton", r.stdout)
+
+
 class Build(Base):
     def test_same_commit_same_bytes_and_missing_files_fail(self):
         a, b = self.t + "/a", self.t + "/b"
