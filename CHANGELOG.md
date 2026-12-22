@@ -5,6 +5,8 @@
 - Steam Deck core, not yet tested on a Deck: `LAYOUT=scopes` protects each game's own systemd scope while it runs; a
   `norn` command for a terminal (docs/CLI.md); a master switch (`norn on`, `norn off`); files for the Deck installer in
   `deck/` (docs/DECK.md).
+- SD card options, off by default, not yet tested on a card: more read-ahead, a cap on unwritten data, preloading games on
+  the card into spare memory; `norn storage` reports where games are and how long they waited for storage.
 
 ## 0.2.0 - 2026-12-21
 

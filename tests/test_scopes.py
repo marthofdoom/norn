@@ -370,6 +370,20 @@ class Watcher(unittest.TestCase):
         self.w.tick()
         self.assertFalse(os.path.exists(self.sig))
 
+    def test_sd_preload_runs_only_when_switched_on(self):
+        calls = []
+        self.w.sdcache.update = lambda procs, games: calls.append("update")
+        self.w.sdcache.stop_all = lambda: calls.append("stop")
+        saved = gp.sd_preload_on
+        try:
+            for on, want in ((False, "stop"), (True, "update")):
+                gp.sd_preload_on = lambda: on
+                del calls[:]
+                self.w.tick()
+                self.assertEqual(calls, [want])
+        finally:
+            gp.sd_preload_on = saved
+
     def test_companions_are_moved_and_the_ram_cache_stays_off_and_says_so_once(self):
         updates = []
         self.w.cache.update = lambda *a: updates.append(a)

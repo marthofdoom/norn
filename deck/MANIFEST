@@ -11,6 +11,9 @@ src/norn_framelog.py	/var/lib/norn-app/norn_framelog.py	0644	root
 src/norn_health.py	/var/lib/norn-app/norn_health.py	0644	root
 src/norn_launch.py	/var/lib/norn-app/norn_launch.py	0644	root
 src/norn_layout.py	/var/lib/norn-app/norn_layout.py	0644	root
+src/norn_sd.py	/var/lib/norn-app/norn_sd.py	0644	root
+src/norn_sdcache.py	/var/lib/norn-app/norn_sdcache.py	0644	root
+src/norn_storage.py	/var/lib/norn-app/norn_storage.py	0644	root
 src/norn_service.py	/var/lib/norn-app/norn_service.py	0644	root
 src/norn_steamopts.py	/var/lib/norn-app/norn_steamopts.py	0644	root
 src/norn_switches.py	/var/lib/norn-app/norn_switches.py	0644	root

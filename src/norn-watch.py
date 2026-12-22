@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import norn_cache
 import norn_common as gp
 import norn_framelog
+import norn_sdcache
+import norn_storage
 
 INTERVAL = 3
 BACKOFF = 60
@@ -48,18 +50,26 @@ class Watcher:
         self.scopes = False     # the scopes layout (Steam Deck), read at every tick
         self.cache = norn_cache.CacheManager(dry, self.adopt)
         self.frames = norn_framelog.Monitor(dry)
+        self.sdcache = norn_sdcache.manager(dry, self.adopt_sd)      # the scopes layout only
+        self.storage = norn_storage.Monitor(dry)
+        self.scope_dir = {}     # reaper key -> the game's scope directory, for the storage wait
 
     def adopt(self, pid):
         """Move a cache child process into gaming.slice so the pages it reads are charged there. The D-Bus call can take
         seconds, so it runs in its own thread: the main loop (and the game-active signal) never waits for it."""
         threading.Thread(target=self.adopt_now, args=(pid,), daemon=True, name="adopt-%d" % pid).start()
 
-    def adopt_now(self, pid):
+    def adopt_sd(self, pid):
+        """The SD preload child: a scope of its own in app.slice with the least CPU weight, protected by nothing."""
+        threading.Thread(target=self.adopt_now, args=(pid, "app.slice", [("CPUWeight", 1)]), daemon=True,
+                         name="adopt-%d" % pid).start()
+
+    def adopt_now(self, pid, target="gaming.slice", extra=()):
         import dbus
         unit = "norn-cache-%d.scope" % pid
         try:
-            props = dbus.Array([("PIDs", dbus.Array([dbus.UInt32(pid)], signature="u")), ("Slice", "gaming.slice")],
-                               signature="(sv)")
+            props = dbus.Array([("PIDs", dbus.Array([dbus.UInt32(pid)], signature="u")), ("Slice", target)]
+                               + [(k, dbus.UInt64(v)) for k, v in extra], signature="(sv)")
             bus = dbus.SessionBus(private=True)              # its own connection: the main loop's is never shared
             try:
                 bus.call_blocking("org.freedesktop.systemd1", "/org/freedesktop/systemd1",
@@ -68,7 +78,7 @@ class Watcher:
             finally:
                 bus.close()
         except Exception as e:
-            log("could not move the cache process %d to gaming.slice: %s (it will not preload)" % (pid, str(e).splitlines()[0] if str(e) else e))
+            log("could not move the cache process %d to %s: %s (it will not preload)" % (pid, target, str(e).splitlines()[0] if str(e) else e))
 
     def save_state(self):
         """Atomically write the owned set so a crash cannot leave a registration behind unnoticed."""
@@ -240,7 +250,9 @@ class Watcher:
                 self.idle[k] = 0
                 out.append(pid)
                 if self.scopes:         # Steam puts each game in a scope of its own
-                    self.eligible[k] = any(gp.in_game_scope(gp.cgroup_path(x)) for x in [pid] + pids)
+                    scope = next(filter(None, (norn_sdcache.scope_of(x) for x in [pid] + pids)), None)
+                    self.eligible[k] = scope is not None
+                    self.scope_dir[k] = gp.CG + scope if scope else None
                 else:
                     self.eligible[k] = gp.in_gaming_slice(gp.cgroup_path(pid))      # the reaper's own group
                 if not self.eligible[k] and ("outside", k) not in self.warned:
@@ -254,6 +266,7 @@ class Watcher:
         for k in [k for k in self.idle if k not in seen]:
             del self.idle[k]
             self.eligible.pop(k, None)
+            self.scope_dir.pop(k, None)
         self.active_keys = {(pid, procs[pid].start) for pid in out}
         return out
 
@@ -279,10 +292,16 @@ class Watcher:
         try:
             if self.scopes:                          # its processes live in gaming.slice, which is not there
                 self.cache.stop_all()
+                if gp.sd_preload_on():              # games on an SD card, with a small budget
+                    self.sdcache.update(procs, games)
+                else:
+                    self.sdcache.stop_all()
+                    self.sdcache.reap()
                 if "cache" not in self.warned:
                     self.warned.add("cache")
                     log("RAM cache off (learning and preload): %s" % gp.NOT_ON_DECK)
             else:
+                self.sdcache.stop_all()
                 self.cache.update(procs, games)      # only decides and signals; the work is in child processes
         except Exception as e:
             log("cache manager error: %r" % (e,))
@@ -291,6 +310,11 @@ class Watcher:
                               if gp.is_reaper(p) and gp.appid(p).isdigit()})      # reads each game's Wine log
         except Exception as e:
             log("frame times error: %r" % (e,))
+        try:
+            self.storage.tick({key(pid): (gp.appid(procs[pid]), self.scope_dir[key(pid)]) for pid in games
+                               if self.scopes and self.scope_dir.get(key(pid))})
+        except Exception as e:
+            log("storage wait error: %r" % (e,))
         live = {key(p) for p in procs}
         for d in (self.game_known, self.comp_known, self.retry):
             for k in [k for k in d if k not in live]:
@@ -353,6 +377,8 @@ class Watcher:
                     self.unregister(k, what)
         self.clear_signal()
         self.cache.shutdown()
+        self.sdcache.shutdown()
+        self.storage.shutdown()
         self.frames.shutdown()
 
 

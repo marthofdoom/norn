@@ -126,7 +126,7 @@ install_conf() {
 # activation files in /usr/local/share/dbus-1/system-services, policy in /etc/dbus-1/system.d,
 # polkit actions in /usr/local/share/polkit-1/actions (see man dbus-daemon and man polkit).
 CTL_NAME=io.github.marthofdoom.norn.Control
-CTL_SWITCH_RE='^(CORE_SPLIT|CACHE_SPLIT|PAUSE|PROTECT)=(on|off)$'
+CTL_SWITCH_RE='^(CORE_SPLIT|CACHE_SPLIT|PAUSE|PROTECT|SD_READAHEAD|SD_WRITE_LIMIT|SD_PRELOAD)=(on|off)$'
 
 # reload_units: daemon-reload, once per run. True if it worked.
 UNITS_RELOADED=

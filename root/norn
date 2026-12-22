@@ -7,7 +7,8 @@ no more, otherwise the surplus would also protect browsers, builds etc.
 Optional game mode (only with a valid root-owned /etc/norn.conf): while a game is active it can keep
 background groups on a few CPUs, hold them to a small part of the L3 cache (resctrl) and freeze chosen
 units. All of it is undone when the game ends, on TERM, at start (after a crash) and by --reset.
-Without /etc/norn.conf every game mode feature is off. With BACKGROUND_CACHE_WAYS=auto the background share of the L3
+Without /etc/norn.conf every game mode feature is off. SD_READAHEAD and SD_WRITE_LIMIT (also off by default) tune SD cards
+while Norn is on, game or not, see the SD card section below. With BACKGROUND_CACHE_WAYS=auto the background share of the L3
 adapts between 1/16 and 1/4 of the ways from the occupancy counters of resctrl; a number keeps it fixed.
 LAYOUT=scopes in /etc/norn.conf (the Steam Deck: no gaming.slice, each game a scope of its own directly in the user's
 app.slice) is a different mode, see the scopes section below: only while a game is active, memory and CPU protection for
@@ -35,6 +36,7 @@ Guest handling (qemu.slice and lxc, as created by Proxmox) does nothing when tho
 """
 import errno
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -188,7 +190,7 @@ def isdir_nolink(path):
 # ---- state: written before every change, removed when everything is restored ------------------
 
 def load_state():
-    st = {"guests": {}, "cpuset": {}, "frozen": [], "l3": {}, "scopes": {}, "cpu_ctl": []}
+    st = {"guests": {}, "cpuset": {}, "frozen": [], "l3": {}, "scopes": {}, "cpu_ctl": [], "sd": {}}
     try:
         with open(STATE) as f:
             raw = f.read()
@@ -231,7 +233,11 @@ def save_state():
 
 # ---- /etc/norn.conf: strict whitelist, never sourced --------------------------------------------
 
-DEFAULT_CONF = {"layout": "slice", "core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [],
+# SD card numbers in /etc/norn.conf: key -> (name here, lowest, highest)
+SD_NUMBERS = {"SD_READAHEAD_KB": ("sd_readahead_kb", 128, 4096), "SD_WRITE_LIMIT_MB": ("sd_write_limit_mb", 16, 512)}
+SD_FLAGS = {"SD_READAHEAD": "sd_readahead", "SD_WRITE_LIMIT": "sd_write_limit", "SD_PRELOAD": "sd_preload"}
+DEFAULT_CONF = {"sd_readahead": False, "sd_write_limit": False, "sd_preload": False, "sd_readahead_kb": 1024,
+                "sd_write_limit_mb": 64, "layout": "slice", "core_split": False, "split_guests": False, "cpus": "auto", "cache_split": False, "ways": "auto", "pause": [],
                 "off": ""}      # off: why every feature is off whatever the switches say ("" = the file is usable)
 CPULIST_RE = re.compile(r"^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$")
 PAUSE_RE = re.compile(r"^(system|user):[A-Za-z0-9@_.\\-]+\.service$")
@@ -290,8 +296,16 @@ def load_conf():
             else:
                 log_once("%s: LAYOUT must be slice or scopes, got %.20r; nothing is applied" % (CONF, val))
                 conf["layout"] = None
-        elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS"):
-            name = {"CORE_SPLIT": "core_split", "CACHE_SPLIT": "cache_split", "SPLIT_GUESTS": "split_guests"}[key]
+        elif key in SD_NUMBERS:
+            name, lo, hi = SD_NUMBERS[key]
+            if re.fullmatch(r"[0-9]{1,6}", val) and lo <= int(val) <= hi:
+                conf[name] = int(val)
+            else:
+                log_once("%s: %s must be a number from %d to %d; that SD setting is off" % (CONF, key, lo, hi))
+                conf[name] = None
+        elif key in ("CORE_SPLIT", "CACHE_SPLIT", "SPLIT_GUESTS") or key in SD_FLAGS:
+            name = SD_FLAGS.get(key) or {"CORE_SPLIT": "core_split", "CACHE_SPLIT": "cache_split",
+                                         "SPLIT_GUESTS": "split_guests"}[key]
             if val in ("on", "off"):
                 conf[name] = val == "on"
             else:
@@ -325,7 +339,7 @@ def load_conf():
 
 # ---- switches: /var/lib/norn/UID.switches, written by norn-control only ------------------------------
 
-SWITCH_KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT")
+SWITCH_KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT", "SD_READAHEAD", "SD_WRITE_LIMIT", "SD_PRELOAD")
 
 
 def load_switches():
@@ -377,8 +391,12 @@ def effective(conf, sw):
     whether the PAUSE list is used. If the file is missing or refused, everything is off whatever the switches say."""
     eff = dict(conf, pause=list(conf["pause"]))
     if conf["off"]:
-        eff.update(core_split=False, cache_split=False, pause=[])
+        eff.update(core_split=False, cache_split=False, pause=[], sd_readahead=False, sd_write_limit=False,
+                   sd_preload=False)
         return eff
+    for key, name in SD_FLAGS.items():
+        if key in sw:
+            eff[name] = sw[key]
     if "CORE_SPLIT" in sw:
         eff["core_split"] = sw["CORE_SPLIT"]
     if "CACHE_SPLIT" in sw:
@@ -1039,6 +1057,7 @@ def restore_game():
 def restore_all():
     restore_game()
     step(scopes_restore)
+    step(sd_restore)
     if R["layout"] == "slice":      # the blanket reset writes dmem files: never in the scopes layout
         step(parents_reset)
     step(guests_restore)
@@ -1160,6 +1179,176 @@ def scopes_tick(total):
                    "protected_mib": (min(used + compositor, cap) >> 28) * 256}
 
 
+# ---- SD cards: read-ahead and the cap on unwritten data ---------------------------------------------------------------
+# Only block devices mmcblkN whose device/type is exactly "SD" are touched: never eMMC ("MMC") or NVMe. A card is known by
+# its CID (kept only as a hash), so a recorded value is never written to another card. A card that is gone takes its
+# settings with it, and its record is dropped.
+# The write limit is on the card's own bdi (Documentation/ABI/testing/sysfs-class-bdi): max_bytes caps its share of the
+# write-back cache, and strict_limit=1 makes that hold "even before the global background dirty limit is reached";
+# without it the cap only counts near the global limits. The kernel turns max_bytes into a ratio of the dirty threshold at
+# the time of writing (mm/page-writeback.c, bdi_set_max_bytes), so it is written again when it has drifted, and what is
+# recorded and restored is that ratio.
+
+SD_NAME_RE = re.compile(r"mmcblk[0-9]+")
+SD_FILES = {"sd_readahead": ("read_ahead_kb",), "sd_write_limit": ("strict_limit", "max_ratio_fine", "max_ratio")}
+
+
+def sd_cards():
+    """{card identity: (name, queue directory, bdi directory or None)} of the SD cards present."""
+    out = {}
+    try:
+        names = sorted(os.listdir(SYS + "/block"))
+    except OSError:
+        return out
+    for n in names:
+        d = "%s/block/%s" % (SYS, n)
+        if not SD_NAME_RE.fullmatch(n) or rd(d + "/device/type") != "SD":
+            continue
+        cid, dev = rd(d + "/device/cid"), rd(d + "/dev")
+        if not cid:
+            log_once("%s: the card cannot be identified; left alone" % n)
+            continue
+        bdi = "%s/class/bdi/%s" % (SYS, dev) if dev and re.fullmatch(r"[0-9]+:[0-9]+", dev) else None
+        out[hashlib.sha256(cid.encode()).hexdigest()[:16]] = (n, d + "/queue", bdi)
+    return out
+
+
+def sd_path(card, key):
+    _name, queue, bdi = card
+    if key == "read_ahead_kb":
+        return queue + "/" + key
+    return bdi + "/" + key if bdi else "/nonexistent"
+
+
+def sd_ratio(card):
+    return "max_ratio_fine" if os.path.isfile(sd_path(card, "max_ratio_fine")) else "max_ratio"
+
+
+def sd_probe(card, feature, conf):
+    """Why this feature cannot be applied to this card ("" = it can)."""
+    number, key = (("sd_readahead_kb", "SD_READAHEAD_KB") if feature == "sd_readahead"
+                   else ("sd_write_limit_mb", "SD_WRITE_LIMIT_MB"))
+    if conf[number] is None:
+        return "%s in %s is not valid" % (key, CONF)
+    needed = ["read_ahead_kb"] if feature == "sd_readahead" else ["max_bytes", "strict_limit", sd_ratio(card)]
+    for name in needed:
+        if rd(sd_path(card, name)) is None:
+            return "this kernel has no %s file for the card" % name
+    return ""
+
+
+def sd_record(ident, card, keys):
+    """Record what these files of a card hold, before the first change. False if that could not be saved."""
+    rec = S["sd"].get(ident) or {"orig": {}}
+    new = {k: rd(sd_path(card, k)) for k in keys if k not in rec["orig"]}
+    if not new:
+        return True
+    if None in new.values():
+        return False
+    rec["orig"].update(new)
+    S["sd"][ident] = rec
+    if save_state():
+        return True
+    for k in new:
+        del rec["orig"][k]
+    if not rec["orig"]:
+        del S["sd"][ident]
+    return False
+
+
+def sd_undo(ident, card, feature):
+    rec = S["sd"].get(ident)
+    if rec is None:
+        return
+    changed = False
+    for key in SD_FILES[feature]:
+        if key not in rec["orig"]:
+            continue
+        path = sd_path(card, key)
+        if os.path.isfile(path) and not put(path, rec["orig"][key]):
+            log_once("could not restore %s; will retry" % path)
+            continue
+        del rec["orig"][key]
+        changed = True
+    if not rec["orig"]:
+        del S["sd"][ident]
+    if changed:
+        log("%s: %s put back" % (card[0], feature))
+        save_state()
+
+
+def sd_apply(ident, card, feature, conf):
+    if sd_probe(card, feature, conf):
+        sd_undo(ident, card, feature)
+        return
+    if feature == "sd_readahead":
+        want, path = str(conf["sd_readahead_kb"]), sd_path(card, "read_ahead_kb")
+        if sd_record(ident, card, ["read_ahead_kb"]) and rd(path) != want and put(path, want):
+            log("%s: read-ahead %s KiB" % (card[0], want))
+        return
+    if not sd_record(ident, card, ["strict_limit", sd_ratio(card)]):
+        return
+    want = conf["sd_write_limit_mb"] << 20
+    path, strict = sd_path(card, "max_bytes"), sd_path(card, "strict_limit")
+    if abs(num(path) - want) > want // 4:
+        if not put(path, want):
+            log_once("%s: the kernel refused the write limit" % card[0])
+            return
+        log("%s: at most %d MiB of unwritten data" % (card[0], conf["sd_write_limit_mb"]))
+    if rd(strict) != "1":
+        put(strict, 1)
+
+
+def sd_drop_gone(cards):
+    gone = [i for i in S["sd"] if i not in cards]
+    for i in gone:
+        del S["sd"][i]
+    if gone:
+        save_state()
+
+
+def sd_restore():
+    """Put every recorded value back on the card it was read from, and nowhere else."""
+    if not S["sd"]:
+        return
+    cards = sd_cards()
+    sd_drop_gone(cards)
+    for ident in list(S["sd"]):
+        for feature in SD_FILES:
+            sd_undo(ident, cards[ident], feature)
+
+
+def sd_tick(conf):
+    cards = sd_cards()
+    sd_drop_gone(cards)
+    for ident, card in cards.items():
+        for feature in SD_FILES:
+            if conf[feature]:
+                sd_apply(ident, card, feature, conf)
+            else:
+                sd_undo(ident, card, feature)
+
+
+def sd_status(conf, seen):
+    """The three SD rows of the status file."""
+    cards = sd_cards()
+    out = {}
+    for feature, key in (("sd_readahead", "SD_READAHEAD"), ("sd_write_limit", "SD_WRITE_LIMIT"),
+                         ("sd_preload", "SD_PRELOAD")):
+        if not cards:
+            why = "no SD card"
+        elif feature == "sd_preload":
+            why = "" if R["layout"] == "scopes" else "only for the scopes layout; the RAM cache covers this here"
+        else:
+            why = next(filter(None, (sd_probe(c, feature, conf) for c in cards.values())), "")
+        applied = any(k in rec["orig"] for rec in S["sd"].values() for k in SD_FILES.get(feature, ()))
+        out[feature] = {"configured": conf[feature], "supported": not why, "applied": applied, "reason": why,
+                        "switch": seen(key)}
+        if feature == "sd_preload" and conf[feature] and not why:
+            out[feature]["reason"] = "runs while a game from the card runs"
+    return out
+
+
 # ---- status for norn-control: /run/norn/UID.status ---------------------------------------------------
 
 def cache_probe():
@@ -1212,6 +1401,7 @@ def build_status(conf, active):
     if pause["configured"] and not pause["applied"]:
         pause["reason"] = "no game running" if not active else "none of the listed jobs is running"
     feats = {"core_split": core, "cache_split": cache, "pause": pause}
+    feats.update(sd_status(conf, seen))
     if raw["off"]:
         for f in feats.values():
             f.update(configured=False, supported=False, applied=False, reason=raw["off"])
@@ -1327,6 +1517,7 @@ def tick(total):
         R["l3sig"], R["l3_retry"] = None, False
         write_status(conf, game_active())
         return
+    sd_tick(conf)
     if layout == "scopes":
         scopes_tick(total)
         write_status(conf, game_active())

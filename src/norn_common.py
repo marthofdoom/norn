@@ -163,28 +163,44 @@ def conf_path():
     return os.environ.get("NORN_CONF") or "/etc/%s.conf" % APP_ID
 
 
-def conf_layout(path=None, owner=None):
-    """The LAYOUT setting the root helper acts on, read by its rules (a regular file owned by root that others cannot
-    write): "scopes", or "slice" (also without such a file), or None for a value it does not know."""
+def root_settings(path, owner=None):
+    """{KEY: value} of a settings file of the root part, read by its rules (a regular file owned by root that others
+    cannot write); {} without such a file."""
+    out = {}
     try:
-        path = path or conf_path()
         st = os.lstat(path)
         want = int(os.environ.get("NORN_CONF_OWNER", "0")) if owner is None else owner
         if not stat.S_ISREG(st.st_mode) or st.st_uid != want or st.st_mode & 0o022:
-            return "slice"
+            return out
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except (OSError, ValueError):
-        return "slice"
-    out = "slice"
+        return out
     for line in lines:
         k, sep, v = line.strip().partition("=")
-        if sep and k.strip() == "LAYOUT":
+        if sep:
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1].strip()
-            out = v if v in ("slice", "scopes") else None
+            out[k.strip()] = v
     return out
+
+
+def conf_layout(path=None, owner=None):
+    """The LAYOUT setting the root helper acts on: "scopes", or "slice" (also without a settings file), or None for a
+    value it does not know."""
+    v = root_settings(path or conf_path(), owner).get("LAYOUT", "slice")
+    return v if v in ("slice", "scopes") else None
+
+
+def sd_preload_on():
+    """SD_PRELOAD as norn.conf and the stored switches say, and the master switch on. Read from the files themselves
+    (both are world readable): the watcher needs it while the root helper is not running."""
+    conf = root_settings(conf_path())
+    if not conf:
+        return False
+    sw = root_settings("%s/%d.switches" % (os.environ.get("NORN_SWITCH_DIR") or "/var/lib/norn", UID))
+    return sw.get("PROTECT") != "off" and sw.get("SD_PRELOAD", conf.get("SD_PRELOAD")) == "on"
 
 
 def in_game_scope(cg):

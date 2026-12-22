@@ -103,7 +103,9 @@ class Basics(CliBase):
         put(self.t + "/app/deck-install.sh", 'echo "$@"\nexit 7\n', 0o755)
         for args, want in ((("proton", "status"), "proton status"), (("proton", "status", "--json"), "proton status --json"),
                            (("proton", "install"), "proton install"), (("proton", "default"), "proton default"),
-                           (("proton", "undo"), "proton undo"), (("update",), "update"), (("uninstall",), "--uninstall")):
+                           (("proton", "undo"), "proton undo"), (("update",), "update"), (("uninstall",), "--uninstall"),
+                           (("proton", "default", "--yes"), "proton default --yes"), (("update", "--yes"), "update --yes"),
+                           (("uninstall", "--yes"), "--uninstall --yes")):
             r = self.norn(*args)
             self.assertEqual((r.returncode, r.stdout.strip()), (7, want), args)
 
@@ -230,7 +232,8 @@ class OnBus(CliBase):
              "protected_mib", "game_scopes", "companion_scopes"]))
         self.assertEqual((d["helper"], d["watcher"], d["protection"], d["game_active"], d["protected_mib"]),
                          ("ok", "running", "on", True, 512))
-        self.assertEqual(sorted(d["features"]), ["cache_split", "core_split", "frame_times", "pause", "ram_cache"])
+        self.assertEqual(sorted(d["features"]), ["cache_split", "core_split", "frame_times", "pause", "ram_cache",
+                                                 "sd_preload", "sd_readahead", "sd_write_limit"])
         for f in d["features"].values():
             self.assertEqual(sorted(f), ["applied", "on", "reason", "supported"])
         text = self.ok("status")

@@ -24,14 +24,17 @@ import norn_data  # noqa: E402
 import norn_health  # noqa: E402
 import norn_launch  # noqa: E402
 import norn_layout  # noqa: E402
+import norn_sd  # noqa: E402
 import norn_steamopts  # noqa: E402
+import norn_storage  # noqa: E402
 import norn_switches  # noqa: E402
 from norn_version import VERSION  # noqa: E402
 
 OK, FAILED, USAGE, UNAVAILABLE = 0, 1, 2, 3
 APP_DIR = "/var/lib/norn-app"
 INSTALLER = "deck-install.sh"
-ROOT_SWITCHES = ("core_split", "cache_split", "pause")
+NOT_DECK_YET = ("core_split", "cache_split", "pause")
+ROOT_SWITCHES = NOT_DECK_YET + ("sd_readahead", "sd_write_limit", "sd_preload")
 USER_SWITCHES = ("ram_cache", "frame_times")
 WATCH_SECONDS = 2
 
@@ -214,7 +217,7 @@ def cmd_set(a):
     name, on = a.feature.replace("-", "_"), a.value == "on"
     if name not in ROOT_SWITCHES + USER_SWITCHES:
         raise Failure("unknown feature %s (one of: %s)" % (a.feature, ", ".join(ROOT_SWITCHES + USER_SWITCHES)), USAGE)
-    if on and name in ROOT_SWITCHES + ("ram_cache",) and gp.conf_layout() == "scopes":
+    if on and name in NOT_DECK_YET + ("ram_cache",) and gp.conf_layout() == "scopes":
         raise Failure("%s is %s" % (name, gp.NOT_ON_DECK))
     if name in ROOT_SWITCHES:
         root_switch(name, on)
@@ -398,18 +401,22 @@ def installer(args):
     os.execv("/bin/bash", ["/bin/bash", path] + args)
 
 
+def yes(a):
+    return ["--yes"] if a.yes else []
+
+
 def cmd_proton(a):
     if a.json and a.action != "status":
         raise Failure("--json goes with proton status only", USAGE)
-    installer(["proton", a.action] + (["--json"] if a.json else []))
+    installer(["proton", a.action] + (["--json"] if a.json else []) + yes(a))
 
 
 def cmd_update(a):
-    installer(["update"])
+    installer(["update"] + yes(a))
 
 
 def cmd_uninstall(a):
-    installer(["--uninstall"])
+    installer(["--uninstall"] + yes(a))
 
 
 # ---- doctor and logs -----------------------------------------------------------------------------
@@ -455,7 +462,7 @@ def doctor_rows():
                 "Master switch: %s." % status["protection"], "" if status["protection"] == "on" else "Run: norn on"),
             row("helper", "Root helper", norn_health.OK if status["helper"] == "ok" else norn_health.ATTENTION,
                 "%s. %s" % (status["helper"], status["error"]))]
-    return rows + norn_health.Health().collect()
+    return rows + card_rows() + norn_health.Health().collect()
 
 
 def cmd_doctor(a):
@@ -494,6 +501,66 @@ def cmd_logs(a):
     return OK
 
 
+# ---- storage -------------------------------------------------------------------------------------
+
+def gib(n):
+    return "?" if n is None else "%.1f GiB" % (n / 2**30)
+
+
+def cmd_storage(a):
+    need_steam()
+    d = norn_storage.report()
+    if a.json:
+        dump(d)
+        return OK
+    for where, s in sorted(d["space"].items()):
+        print("%-9s %s free of %s" % (where, gib(s["free_bytes"]), gib(s["total_bytes"])))
+    print("Games (wait: share of a session in which the game waited for storage, last %d sessions):" % norn_storage.KEEP)
+    for g in d["games"]:
+        wait = "%.1f%%" % g["wait_percent"] if g["wait_percent"] is not None else "not measured: " + g["reason"]
+        print("  %-9s %9s  %s: %s" % (g["location"], gib(g["size_bytes"]), g["name"], wait))
+    if d["suggestions"]:
+        print("Card games that waited longest; moving them to internal storage (Steam: Settings, Storage) may help:")
+        for s in d["suggestions"]:
+            print("  %s: %.1f%% waiting, %s%s" % (s["name"], s["wait_percent"], gib(s["size_bytes"]),
+                                                  "" if s["fits"] else ", does not fit in the free internal space"))
+    else:
+        print("No measured card game waited enough to suggest moving it.")
+    return OK
+
+
+def card_rows():
+    """doctor's rows about the SD card. No serial number, card identity or mount point."""
+    row = norn_health.row
+    present = norn_sd.cards()
+    if not present:
+        return [row("sdcard", "SD card", norn_health.INFO, "No SD card is in.")]
+    out = []
+    for n, card in enumerate(present):
+        suffix = "" if n == 0 else str(n + 1)
+        mode = norn_sd.bus_mode(card)
+        out.append(row("sdcard" + suffix, "SD card", norn_health.INFO, "Present. Bus mode: %s."
+                       % (mode or "not readable without root")))
+        for name, source, point, options in norn_sd.card_mounts():
+            if name != card:
+                continue
+            space, errors = norn_sd.space(point), norn_sd.ext4_errors(source)
+            found = "%s free of %s." % (gib(space[0]), gib(space[1])) if space else "Free space unknown."
+            status, todo = norn_health.OK, ""
+            if "ro" in options:
+                status = norn_health.ATTENTION
+                found += " Mounted read-only."
+                todo = "A card is often remounted read-only after errors: back up what is on it and check it."
+            if errors:
+                status = norn_health.ATTENTION
+                found += " The file system has recorded %d error(s)." % errors
+                todo = "Back up what is on the card and check it (fsck, or format it in Steam)."
+            elif errors == 0:
+                found += " No file system errors recorded."
+            out.append(row("sdfs%s-%s" % (suffix, os.path.basename(source)), "SD card file system", status, found, todo))
+    return out
+
+
 # ---- main ----------------------------------------------------------------------------------------
 
 def parser():
@@ -516,6 +583,7 @@ def parser():
     p.add_argument("feature", help=", ".join(ROOT_SWITCHES + USER_SWITCHES))
     p.add_argument("value", choices=["on", "off"])
     add("games", cmd_games, "installed games and their core settings", True)
+    add("storage", cmd_storage, "where games are (SD card or internal) and how long they waited for storage", True)
     p = add("game", cmd_game, "one game's settings", True)
     p.add_argument("appid", type=appid_value)
     p.add_argument("--cores", type=cores_value, help="all, physical or a number of physical cores")
@@ -533,11 +601,13 @@ def parser():
     csub.add_parser("list", help="show the list").add_argument("--json", action="store_true")
     p = add("proton", cmd_proton, "the Proton build the installer manages", True)
     p.add_argument("action", choices=["status", "install", "default", "undo"])
+    p.add_argument("--yes", action="store_true", help="ask nothing; take the installer's default answers")
     add("doctor", cmd_doctor, "read-only check of the settings that matter", True)
     add("logs", cmd_logs, "recent messages of Norn's services", True).add_argument(
         "-n", "--lines", type=int, default=50)
-    add("update", cmd_update, "update this installation")
-    add("uninstall", cmd_uninstall, "remove Norn")
+    for name, fn, text in (("update", cmd_update, "update this installation"), ("uninstall", cmd_uninstall, "remove Norn")):
+        add(name, fn, text + " (sudo asks for your password: use a terminal)").add_argument(
+            "--yes", action="store_true", help="ask nothing; take the installer's default answers")
     return ap
 
 

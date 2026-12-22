@@ -6,13 +6,13 @@ Bus name, interface and name of the object path (/ instead of .): io.github.mart
 Exactly two methods, nothing else:
   GetStatus() -> s            JSON for the CALLER's uid: the helper's /run/norn/UID.status plus the stored switches.
                               No authorisation needed; the answer holds nothing secret.
-  SetFeature(s feature, b on) feature is core_split, cache_split, pause or protect (the master switch for all
-                              protection, on unless stored off); anything else is a D-Bus error. Needs
+  SetFeature(s feature, b on) feature is core_split, cache_split, pause, sd_readahead, sd_write_limit, sd_preload or
+                              protect (the master switch, on unless stored off); anything else is a D-Bus error. Needs
                               polkit io.github.marthofdoom.norn.set-feature (asked asynchronously, so a password
                               prompt never blocks GetStatus). Any error or timeout from polkit is a denial.
 The caller's uid is the one the bus daemon reports for its unique name, never an argument. Uid 0 and uids without an
 enabled norn@UID.service are refused. The only thing stored is /var/lib/norn/UID.switches (KEY=on|off lines for
-CORE_SPLIT, CACHE_SPLIT, PAUSE, PROTECT); /etc/norn.conf is never written. Which jobs, cores and cache size are used stays
+CORE_SPLIT, CACHE_SPLIT, PAUSE, PROTECT, SD_READAHEAD, SD_WRITE_LIMIT, SD_PRELOAD); /etc/norn.conf is never written. Which jobs, cores and cache size are used stays
 in /etc/norn.conf.
 
 Test hooks: SWITCH_DIR (default /var/lib/norn), STATE_DIR (default /run/norn), OWNER (uid that must own the files,
@@ -35,9 +35,10 @@ E = os.environ
 NAME = "io.github.marthofdoom.norn.Control"
 PATH = "/io/github/marthofdoom/norn/Control"
 ACTION = "io.github.marthofdoom.norn.set-feature"
-FEATURES = {"core_split": "CORE_SPLIT", "cache_split": "CACHE_SPLIT", "pause": "PAUSE"}
+FEATURES = {"core_split": "CORE_SPLIT", "cache_split": "CACHE_SPLIT", "pause": "PAUSE",
+            "sd_readahead": "SD_READAHEAD", "sd_write_limit": "SD_WRITE_LIMIT", "sd_preload": "SD_PRELOAD"}
 SWITCHES = dict(FEATURES, protect="PROTECT")      # what SetFeature takes; "protect" is not a row of the features
-KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT")
+KEYS = ("CORE_SPLIT", "CACHE_SPLIT", "PAUSE", "PROTECT", "SD_READAHEAD", "SD_WRITE_LIMIT", "SD_PRELOAD")
 SWITCH_DIR = E.get("SWITCH_DIR", "/var/lib/norn")
 STATE_DIR = E.get("STATE_DIR", "/run/norn")
 OWNER = int(E.get("OWNER", "0"))
@@ -340,7 +341,7 @@ class Control(dbus.service.Object):
         self.last = time.monotonic()
         try:
             if not isinstance(feature, dbus.String) or not isinstance(on, dbus.Boolean) or str(feature) not in SWITCHES:
-                raise BadArgument("feature must be core_split, cache_split, pause or protect, and on a boolean")
+                raise BadArgument("feature must be one of %s, and on a boolean" % ", ".join(sorted(SWITCHES)))
             uid = self.caller_uid(sender)
             if self.pending.get(uid) or sum(self.pending.values()) >= MAX_PENDING:
                 raise Busy("an authorisation is already waiting")
