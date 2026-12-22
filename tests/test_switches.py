@@ -147,11 +147,12 @@ class MidGame(SwitchBase):
         time.sleep(0.4)
         self.assertFalse(self.applied())
         self.switches(core_split="on")
-        self.assertTrue(wait_for(self.applied))
-        self.assertEqual(self.user_cpus("app.slice"), "0-1,8-9")
+        # the helper changes one group after another: wait for each
+        self.assertTrue(wait_for(lambda: self.applied() and self.user_cpus("app.slice") == "0-1,8-9"
+                                 and self.user_cpus("background.slice") == "0-1,8-9"))
         self.switches(core_split="off")
-        self.assertTrue(wait_for(lambda: self.cpus("system.slice") == "0-15"))
-        self.assertEqual(self.user_cpus("app.slice"), "")                 # the empty original is back
+        self.assertTrue(wait_for(lambda: self.cpus("system.slice") == "0-15" and self.user_cpus("app.slice") == ""
+                                 and self.user_cpus("background.slice") == ""))      # the empty originals are back
         self.assertTrue(self.stop(pr) is not None)
         self.assertFalse(os.path.exists(self.tmp.name + "/state/%s.state" % UID))
 

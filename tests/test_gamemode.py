@@ -116,16 +116,16 @@ class CoreSplitTest(GameBase):
         self.write_conf(CONF_ON)
         self.set_game(True)
         pr = self.start()
-        self.assertTrue(wait_for(self.applied))
-        self.assertEqual(self.user_cpus("app.slice"), "0-1,8-9")
-        self.assertEqual(self.user_cpus("background.slice"), "0-1,8-9")
+        # the helper changes one group after another: wait for each
+        self.assertTrue(wait_for(lambda: self.applied() and self.user_cpus("app.slice") == "0-1,8-9"
+                                 and self.user_cpus("background.slice") == "0-1,8-9"))
         self.assertEqual(self.cpus("system.slice/child.service"), "0-15")      # children untouched
         self.assertEqual(read(self.gaming + "/cpuset.cpus"), "0-15")           # gaming.slice untouched
         self.assertEqual(self.cpus("qemu.slice"), "0-15")                       # guests untouched by default
         self.assertEqual(self.cpus("lxc"), "0-15")
         self.set_game(False)
-        self.assertTrue(wait_for(lambda: self.cpus("system.slice") == "0-15"))
-        self.assertEqual(self.user_cpus("app.slice"), "")                      # empty original restored
+        self.assertTrue(wait_for(lambda: self.cpus("system.slice") == "0-15" and self.user_cpus("app.slice") == ""
+                                 and self.user_cpus("background.slice") == ""))      # empty originals restored
         self.stop(pr)
         self.assertFalse(os.path.exists(self.tmp.name + "/state/%s.state" % UID))
 

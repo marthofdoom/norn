@@ -277,7 +277,7 @@ class Watcher:
         nothing = bool(forced) and layout is None       # stated by the unit, not by the settings file: apply nothing
         if nothing and "layout" not in self.warned:
             self.warned.add("layout")
-            log("nothing is applied: %s is missing, refused or does not say LAYOUT=%s" % (gp.conf_path(), forced))
+            log("nothing is applied: %s is missing, unreadable, refused or does not say LAYOUT=%s" % (gp.conf_path(), forced))
         elif not nothing:
             self.warned.discard("layout")
         key = lambda pid: (pid, procs[pid].start)

@@ -58,7 +58,8 @@ On the Steam Deck `core_split`, `cache_split`, `pause` and `ram_cache` are not a
 `logs`: `helper`, `watcher` (lists of lines).
 
 `on`, `off` and `set` of a root-side feature print that the switch was stored, then what the root helper really does about
-it (in force, or why not), waiting a few seconds for it.
+it (in force, or why not), waiting a few seconds for it. Their exit code 0 means stored, not in force: a script reads what
+is in force from `norn status --json`.
 
 ## SD card
 

@@ -16,6 +16,7 @@ import norn_sd  # noqa: E402
 CAP = 1 << 30           # the most that is preloaded for one session
 SPARE_SHARE = 4         # and never more than this part of the available memory
 CHECK_S = 1.0           # how often a scan looks at the pressure
+OTHERS = 4000           # files the profile does not name that the look three minutes in opens as well
 SCOPE_RE = re.compile(r"/app\.slice/norn-cache-[0-9]+\.scope$")
 
 
@@ -60,12 +61,17 @@ class Sys(norn_cache.Sys):
         return None
 
 
+class GiveUp(norn_cache.Stop):
+    """Pressure lasted: this scan is given up (the session goes on where it can)."""
+
+
 class Session(norn_cache.Session):
     checked = 0.0
+    unknown = False         # no first scan: what was cached before the game is not known
 
     def tick(self):
-        """Called inside every scan: hold it while memory or storage is under pressure, give the session up if that
-        lasts. A card is slow and the Deck's memory small."""
+        """Called inside every scan: hold it while memory or storage is under pressure, give the scan up if that lasts.
+        A card is slow and the Deck's memory small."""
         super().tick()
         if self.sys.now() - self.checked < CHECK_S:
             return
@@ -80,13 +86,80 @@ class Session(norn_cache.Session):
                 self.log("%s: scan paused (%s)" % (self.name, why))
             if self.sys.now() - since >= norn_cache.PAUSE_GIVE_UP_S:
                 self.log("%s: scan given up (%s)" % (self.name, why))
-                raise norn_cache.Stop()
+                raise GiveUp()
             self.pump(2)
             super().tick()          # a stop, and the final scan's time limit, still count
 
+    def scan_baseline(self):
+        """A first scan given up does not end the session, and is not taken later either: files the game has loaded by
+        then must not count as cached before it."""
+        self.unknown = False
+        try:
+            return super().scan_baseline()
+        except GiveUp:
+            self.unknown = True
+            self.log("%s: no first scan; what was cached before the game stays unknown" % self.name)
+            info = {p: norn_cache.file_stat(p) for p in self.prof["files"]}
+            return {p: st for p, st in info.items() if st}, {}, False
+
+    def begin(self):
+        super().begin()
+        if self.unknown:
+            self.cold = False               # neither cold nor warm is known: left out of the storage verdict
+
+    def judge(self, s1, s2):
+        """Without a first scan, everything seen cached is of unknown origin: chunks in the profile keep what they had,
+        new ones are probable ones, and there is no hit rate."""
+        if not self.unknown:
+            return super().judge(s1, s2)
+        seen = {}
+        for snap in (s1, s2):
+            for p, chunks in snap.items():
+                seen[p] = seen.get(p, frozenset()) | chunks
+        return seen, True, (0, 0)
+
     def first_scan(self):
-        """No rescan of the whole game three minutes in, while it is being played from the card: the session is learned
-        from the first and the final scan alone."""
+        """Three minutes in: the storage wait and the counters, and a look at the profile's files and a bounded number of
+        others, not the whole game (it is being played from the card)."""
+        self.first_done = True
+        self.c1 = self.counter_delta()
+        self.io1 = self.io_now()                    # before the look: its own reading is not the game's waiting
+        self.t1 = self.sys.now()
+        self.s1, self.looked = {}, set()
+        if self.unknown:                            # the first walk was cut short: the names are still needed
+            try:
+                for p, _size, _mtime in norn_cache.iter_files(self.roots, tick=self.tick):
+                    self.names.setdefault(p, p)
+            except GiveUp:
+                return
+        others = sorted((p for p in self.names if p not in self.prof["files"]), key=lambda p: (p.count("/"), p))
+        if len(others) > OTHERS:                    # shallow files first, then the next lot each session
+            at = self.prof["sessions"] * OTHERS % len(others)
+            others = (others[at:] + others[:at])[:OTHERS]
+        try:
+            self.look(list(self.prof["files"]) + others)
+        except GiveUp:
+            self.s1, self.looked = {}, set()
+
+    def look(self, paths):
+        """What of these files is cached now and was not at the start, into s1; looked gets the files opened."""
+        for k, p in enumerate(paths):
+            if k % 64 == 0:
+                self.tick()
+            st = norn_cache.file_stat(p)
+            fd = norn_cache.open_checked(p, *st) if st else None
+            if fd is None:
+                continue
+            try:
+                cached = norn_cache.cached_chunks(self.sys, fd, st[0]) - self.s0.get(p, frozenset())
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+            self.looked.add(p)
+            cached = {i for i in cached if (p, i) not in self.preloaded and (p, i) not in self.skipped}
+            if cached:
+                self.s1[p] = norn_cache.shared(cached)
 
     def budget(self):
         """Only spare memory: at most CAP, at most a quarter of what is available now."""
