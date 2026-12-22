@@ -61,7 +61,8 @@ class Manifest(unittest.TestCase):
     def test_the_user_units_and_root_units_differ_from_the_desktop_only_in_paths(self):
         strip = lambda t: [l for l in t.splitlines() if not l.startswith(("Exec", "Description"))]
         for f in ("norn@.service", "norn-control.service"):
-            self.assertEqual(strip(read("root", f)), strip(read("deck", f)), f)
+            own = lambda t: [l for l in strip(t) if "NORN_LAYOUT" not in l and not l.startswith("# the layout")]
+            self.assertEqual(own(read("root", f)), own(read("deck", f)), f)
 
     def test_norn_run_is_the_desktop_stub_and_runs_the_game_without_norn(self):
         stub = read("deck/norn-run")

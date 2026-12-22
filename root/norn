@@ -86,6 +86,9 @@ def reserve(total):
 
 SCOPE_RESERVE = 3 << 30    # scopes layout: the most left unprotected on a machine whose GPU shares the RAM
 LAYOUTS = ("slice", "scopes")
+# The Deck's unit states the layout itself (Environment=NORN_LAYOUT=scopes): then a settings file that is missing, refused
+# or says anything else means "apply nothing", never the slice layout's writes.
+FORCED_LAYOUT = E.get("NORN_LAYOUT", "")
 NOT_ON_DECK = "not available on the Steam Deck yet"
 # the only scopes the scopes layout touches: Steam's games and our own companion scopes (norn-watch names them)
 GAME_SCOPE_RE = re.compile(r"app-steam-app[0-9]+-[0-9]+\.scope")
@@ -129,6 +132,7 @@ R = {"files": None, "conf": None, "sw": {}, "l3sig": None, "status": None, "stat
      "layout": "slice",     # the layout whose writes are in force; None = unknown or invalid, nothing is applied
      "scopes_seen": False,  # the scopes layout ran: a settings file that cannot be read must not switch to the slice writes
      "scopes": None,        # what the scopes layout protects right now, for the status file
+     "sd_said": {},         # card -> the write limit already logged: once per setting, not at every rewrite
      "ad": None}            # the adaptive L3 split of this game, see adapt_setup
 
 
@@ -1190,6 +1194,7 @@ def scopes_tick(total):
 # recorded and restored is that ratio.
 
 SD_NAME_RE = re.compile(r"mmcblk[0-9]+")
+SD_PAGE_KB = 4             # the kernel keeps read-ahead in whole pages
 SD_FILES = {"sd_readahead": ("read_ahead_kb",), "sd_write_limit": ("strict_limit", "max_ratio_fine", "max_ratio")}
 
 
@@ -1237,6 +1242,14 @@ def sd_probe(card, feature, conf):
     return ""
 
 
+def sd_holds(card, feature, conf):
+    """Read back: does the card really hold the configured value?"""
+    if feature == "sd_readahead":
+        return abs(num(sd_path(card, "read_ahead_kb")) - conf["sd_readahead_kb"]) < SD_PAGE_KB
+    want = conf["sd_write_limit_mb"] << 20
+    return rd(sd_path(card, "strict_limit")) == "1" and abs(num(sd_path(card, "max_bytes")) - want) <= want // 4
+
+
 def sd_record(ident, card, keys):
     """Record what these files of a card hold, before the first change. False if that could not be saved."""
     rec = S["sd"].get(ident) or {"orig": {}}
@@ -1272,6 +1285,8 @@ def sd_undo(ident, card, feature):
         changed = True
     if not rec["orig"]:
         del S["sd"][ident]
+    if feature == "sd_write_limit":
+        R["sd_said"].pop(ident, None)
     if changed:
         log("%s: %s put back" % (card[0], feature))
         save_state()
@@ -1283,26 +1298,33 @@ def sd_apply(ident, card, feature, conf):
         return
     if feature == "sd_readahead":
         want, path = str(conf["sd_readahead_kb"]), sd_path(card, "read_ahead_kb")
-        if sd_record(ident, card, ["read_ahead_kb"]) and rd(path) != want and put(path, want):
-            log("%s: read-ahead %s KiB" % (card[0], want))
+        if sd_record(ident, card, ["read_ahead_kb"]) and not sd_holds(card, feature, conf):
+            if put(path, want) and sd_holds(card, feature, conf):
+                log("%s: read-ahead %s KiB" % (card[0], want))
+            else:
+                log_once("%s: the kernel refused the read-ahead of %s KiB" % (card[0], want))
         return
     if not sd_record(ident, card, ["strict_limit", sd_ratio(card)]):
         return
-    want = conf["sd_write_limit_mb"] << 20
+    mib = conf["sd_write_limit_mb"]
+    want = mib << 20
     path, strict = sd_path(card, "max_bytes"), sd_path(card, "strict_limit")
-    if abs(num(path) - want) > want // 4:
-        if not put(path, want):
-            log_once("%s: the kernel refused the write limit" % card[0])
-            return
-        log("%s: at most %d MiB of unwritten data" % (card[0], conf["sd_write_limit_mb"]))
-    if rd(strict) != "1":
-        put(strict, 1)
+    # EINVAL is a real answer: max_bytes above the current dirty threshold is refused
+    if abs(num(path) - want) <= want // 4 or put(path, want):
+        if rd(strict) != "1":
+            put(strict, 1)
+    if not sd_holds(card, feature, conf):
+        log_once("%s: the kernel refused the write limit of %d MiB" % (card[0], mib))
+    elif R["sd_said"].get(ident) != want:
+        R["sd_said"][ident] = want
+        log("%s: at most %d MiB of unwritten data" % (card[0], mib))
 
 
 def sd_drop_gone(cards):
     gone = [i for i in S["sd"] if i not in cards]
     for i in gone:
         del S["sd"][i]
+        R["sd_said"].pop(i, None)
     if gone:
         save_state()
 
@@ -1335,14 +1357,22 @@ def sd_status(conf, seen):
     out = {}
     for feature, key in (("sd_readahead", "SD_READAHEAD"), ("sd_write_limit", "SD_WRITE_LIMIT"),
                          ("sd_preload", "SD_PRELOAD")):
+        why_not = ""
         if not cards:
             why = "no SD card"
         elif feature == "sd_preload":
             why = "" if R["layout"] == "scopes" else "only for the scopes layout; the RAM cache covers this here"
         else:
             why = next(filter(None, (sd_probe(c, feature, conf) for c in cards.values())), "")
-        applied = any(k in rec["orig"] for rec in S["sd"].values() for k in SD_FILES.get(feature, ()))
-        out[feature] = {"configured": conf[feature], "supported": not why, "applied": applied, "reason": why,
+        if feature == "sd_preload":
+            applied = False
+        elif conf[feature]:          # from the files, not from what we meant to write
+            applied = not why and all(sd_holds(c, feature, conf) for c in cards.values())
+            if not why and not applied:
+                why_not = "the kernel refused it"
+        else:                        # off, but something is still not put back
+            applied = any(k in rec["orig"] for rec in S["sd"].values() for k in SD_FILES[feature])
+        out[feature] = {"configured": conf[feature], "supported": not why, "applied": applied, "reason": why or why_not,
                         "switch": seen(key)}
         if feature == "sd_preload" and conf[feature] and not why:
             out[feature]["reason"] = "runs while a game from the card runs"
@@ -1408,7 +1438,8 @@ def build_status(conf, active):
     protect = sw.get("PROTECT", True)
     for f in feats.values():
         if R["layout"] is None:
-            f.update(supported=False, applied=False, reason=raw["off"] or "LAYOUT in %s is not valid" % CONF)
+            f.update(supported=False, applied=False, reason=raw["off"] or (
+                "%s does not say LAYOUT=%s" % (CONF, FORCED_LAYOUT) if FORCED_LAYOUT else "LAYOUT in %s is not valid" % CONF))
         elif not protect and f["supported"]:
             f.update(applied=False, reason="all protection is off")
     out = {"version": 1, "uid": int(GAMER_UID), "pid": os.getpid(), "game_active": active,
@@ -1499,7 +1530,13 @@ def reconcile(conf, cpus):
 
 def layout_of(conf):
     """"slice", "scopes" or None (apply nothing). Only a settings file that was read says which; once the scopes layout
-    has run, a file that is missing or refused does not mean "slice", whose writes include dmem files."""
+    has run, a file that is missing or refused does not mean "slice", whose writes include dmem files. With the layout
+    stated by the unit (FORCED_LAYOUT), only a settings file that says the same applies anything, also at the first start."""
+    if FORCED_LAYOUT:
+        if not conf["off"] and conf["layout"] == FORCED_LAYOUT:
+            return FORCED_LAYOUT
+        log_once("nothing is applied: %s" % (conf["off"] or "%s does not say LAYOUT=%s" % (CONF, FORCED_LAYOUT)))
+        return None
     if conf["off"] and R["scopes_seen"]:
         return None
     return conf["layout"]
