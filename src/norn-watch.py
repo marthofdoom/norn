@@ -330,7 +330,7 @@ class Watcher:
             log("cache manager error: %r" % (e,))
         try:
             self.frames.tick({key(pid): int(gp.appid(p)) for pid, p in procs.items()
-                              if gp.is_reaper(p) and gp.appid(p).isdigit()})      # reads each game's Wine log
+                              if gp.is_reaper(p) and gp.appid(p).isdigit()}, procs)   # Wine log or interface
         except Exception as e:
             log("frame times error: %r" % (e,))
         try:
@@ -440,10 +440,12 @@ def main():
             log("tick error: %r" % (e,))
         if a.once:
             return 0
-        for _ in range(INTERVAL * 4):
+        for n in range(INTERVAL * 4):
             if w.stop:
                 break
             time.sleep(0.25)
+            if n % 4 == 3:
+                w.frames.poll()             # the frame-time interface, about once a second
     if service is not None:
         service.stop()
     w.shutdown()

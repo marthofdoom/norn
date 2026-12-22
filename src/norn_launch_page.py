@@ -23,13 +23,12 @@ LAYOUTS = (("Default", None), ("All threads", nl.ALL), ("One thread per physical
 NEEDS_INSTALL = ("The Launch page needs the installed version of Norn (the Debian package, or install.sh from the source). "
                  "This sandboxed window cannot see Steam's settings, and it asks for no permission to.")
 NOT_MEASURED = "not measured: this game has its own WINEDEBUG setting"
-MEASURE_NOTE = ("Off unless you tick it. For games started through norn-run with a recognised Proton, Norn asks Wine "
-                "(WINEDEBUG) to write its own debug output about frames. Nothing is loaded into the game. Lows and "
-                "stutters require GE-Proton with Norn's frame-time patch (see the README); other Proton "
-                "versions give the average frame rate only, where they report it. Once the PC has been up for more than "
-                "10.67 days (sleep not counted), measuring needs a reboot or a Proton with that fix. A game can end with "
-                "a broken pipe if Norn's filter process is killed. Each game's last result is in the Cache tab. Not "
-                "tested with a real game.")
+MEASURE_NOTE = ("Off unless you tick it. A Proton with the frame-time interface (see the README) then reports every frame of its "
+                "games by itself, without a launch option. With another recognised Proton only games started through "
+                "norn-run are measured, from Wine's own debug output, and most give the average frame rate only. Nothing "
+                "is loaded into the game. In that second case a game can end with a broken pipe if Norn's filter process "
+                "is killed, and once the PC has been up for more than 10.67 days (sleep not counted) measuring needs a "
+                "reboot. Each game's last result is in the Cache tab.")
 NO_EFFECT = "This layout changes nothing on this CPU: the game keeps all threads."
 TUNE_TEXTS = ("Off", "Watch: observe only", "Auto: try layouts and keep a clearly better one")  # norn_tune.MODES
 COLUMNS = ("Game", "Proton", "Current launch options", "State")

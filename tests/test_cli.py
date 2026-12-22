@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import _path
@@ -259,6 +260,29 @@ class OnBus(CliBase):
         text = self.ok("status")
         self.assertIn("not available on the Steam Deck yet", text)
         self.assertIn("512 MiB", text)
+
+    def test_status_and_games_show_frame_times_of_a_running_game(self):
+        self.helper_status()
+        self.steam()
+        # the CLI scans the real /proc for running games, so this one is stated to it
+        code = ("import sys\nsys.path.insert(0, %r)\nimport norn_cli\nnorn_cli.running_games = lambda: {'10': 'Ten'}\n"
+                "sys.exit(norn_cli.main(sys.argv[1:]))\n" % os.path.join(_path.ROOT, "src"))
+
+        def run(*args):
+            r = subprocess.run([sys.executable, "-I", "-c", code] + list(args), env=dict(self.env, XDG_RUNTIME_DIR=run_dir),
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        run_dir = self.t + "/run"
+        self.assertIn("Ten: frame times: off", run("status"))
+        put(self.t + "/launch.json", '{"measure_frames": true}')
+        put(run_dir + "/norn/frames-now.json", json.dumps(
+            {"at": time.monotonic(), "games": {"10": {"state": "measured", "avg_fps": 60.0, "low1_fps": 48.0}}}))
+        self.assertIn("Ten: 60.0 fps average, 1% low 48.0", run("status"))
+        self.assertEqual(json.loads(run("status", "--json"))["games"][0]["frames"]["avg_fps"], 60.0)
+        self.assertIn("(running)\n                      60.0 fps average", run("games"))
+        self.assertEqual(json.loads(run("games", "--json"))["games"][0]["frames"]["state"], "measured")
 
     def test_status_with_the_helper_not_running(self):
         d = self.js("status", "--json", code=3)

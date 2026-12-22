@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import socket
 import tempfile
 import time
 import unittest
@@ -32,6 +33,8 @@ class HealthBase(unittest.TestCase):
         self.h.group_exists = lambda n: n == "gamemode"
         self.h.service_active = lambda user, unit: True
         self.h.signal = self.tmp.name + "/game-active"
+        self.h.display = lambda: True
+        self.h.gaming_mode = lambda: False
         self.h.conf_owner = os.getuid()
         put(self.tmp.name, "/usercg/memory.low", "12884901888\n")
         put(self.tmp.name, "/usercg/gaming.slice/memory.current", "1\n")
@@ -75,6 +78,41 @@ class Rows(HealthBase):
                           ("Vrr: Never\n", nh.ATTENTION), ("Vrr: incapable\n", nh.INFO), ("nothing\n", nh.NA)):
             self.h.run = lambda cmd, o=out: o
             self.assertEqual(self.row("vrr")["status"], want, out)
+
+    def test_vrr_never_starts_kscreen_doctor_without_a_desktop(self):
+        ran = []
+        self.h.run = ran.append
+        for gaming, display, word in ((True, True, "Gaming Mode"), (False, False, "no Wayland or X display")):
+            self.h.gaming_mode, self.h.display = lambda g=gaming: g, lambda d=display: d
+            r = self.row("vrr")
+            self.assertEqual(r["status"], nh.NA)
+            self.assertIn(word, r["found"])
+        self.assertEqual(ran, [])
+
+    def test_usable_display(self):
+        self.assertFalse(nh.usable_display({}))
+        self.assertFalse(nh.usable_display({"DISPLAY": "somewhere:10.0"}))
+        self.assertFalse(nh.usable_display({"DISPLAY": ":987"}))
+        self.assertFalse(nh.usable_display({"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": self.tmp.name}))
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(self.tmp.name + "/wayland-0")
+            self.assertTrue(nh.usable_display({"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": self.tmp.name}))
+            self.assertTrue(nh.usable_display({"WAYLAND_DISPLAY": self.tmp.name + "/wayland-0"}))
+
+    def test_game_now_in_the_scopes_layout_names_a_running_game(self):
+        put(self.root, "/etc/norn.conf", "LAYOUT=scopes\n")
+        os.chmod(self.root + "/etc/norn.conf", 0o644)
+        self.assertEqual(self.row("game")["found"], "No game is active.")
+        for pid, ppid, argv in ((100, 1, "/x/reaper\0SteamLaunch\0AppId=12345\0"), (101, 100, "game.exe\0")):
+            put(self.root, "/proc/%d/stat" % pid, "%d (%s) S %d %s 5 0 0\n"
+                % (pid, "reaper" if pid == 100 else "game.exe", ppid, " ".join("0" * 17)))
+            put(self.root, "/proc/%d/cmdline" % pid, argv)
+        self.h.names.name = lambda app: "Example Game"
+        r = self.row("game")
+        self.assertEqual((r["status"], r["found"].split(",")[0]), (nh.ATTENTION, "Running: Example Game"))
+        with open(self.h.signal, "w"):
+            pass
+        self.assertEqual(self.row("game")["found"], "A game is active.")
 
     def test_services(self):
         self.assertEqual(self.row("services")["status"], nh.OK)

@@ -240,10 +240,26 @@ class Proton:
         os.unlink(self.record)
         return "Steam's default Proton is back to what it was"
 
+    def own_choices(self):
+        """(installed games with a Proton setting of their own, the number of non-Steam entries with one). Reads only."""
+        data = self.files.read(self.config)
+        mapping = _find(data)[1]
+        installed, games, other = self.files.installed(), [], 0
+        for n in mapping.children if mapping else []:
+            app = n.key.decode("utf-8", "replace")
+            tool = values(data, n)["name"] if app != "0" and n.children is not None else ""
+            if not tool:
+                continue
+            if gp.is_non_steam(app):
+                other += 1
+            elif app in installed and not so.TOOL_NAME_RE.match(installed[app]):
+                games.append({"appid": app, "name": installed[app], "proton": tool})
+        return sorted(games, key=lambda g: (g["name"].lower(), g["appid"])), other
+
     def status(self, name):
         out = {"name": name, "installed": os.path.isfile(os.path.join(tool_dir(self.home, name), "compatibilitytool.vdf")),
                "default": None, "is_default": False, "set_by_norn": False, "error": None,
-               "steam_running": so.steam_running(self.proc)}
+               "steam_running": so.steam_running(self.proc), "own_games": [], "own_non_steam": 0}
         try:
             cur = self.current()[1]
             rec = self.saved()
@@ -251,6 +267,7 @@ class Proton:
                 out["default"] = cur["name"]
                 out["is_default"] = cur["name"] == tool_name(self.home, name)
                 out["set_by_norn"] = bool(rec and cur in rec["applied"])
+            out["own_games"], out["own_non_steam"] = self.own_choices()
         except (so.Refused, OSError) as e:
             out["error"] = str(e)
         return out
@@ -268,9 +285,19 @@ class Proton:
             return True
 
 
+def own_lines(games, other):
+    out = []
+    if games:
+        out.append("Games with their own Proton setting, which do not follow the default (not changed):")
+        out += ["  %s: %s" % (g["name"], g["proton"]) for g in games]
+    if other:
+        out.append("Non-Steam entries with their own Proton setting: %d" % other)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["status", "set", "undo", "busy", "used"])
+    ap.add_argument("action", choices=["status", "set", "undo", "busy", "used", "own"])
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--proc", default="/proc")
@@ -281,6 +308,9 @@ def main(argv=None):
             print("game" if game_running(a.proc) else "steam" if so.steam_running(a.proc) else "none")
         elif a.action == "used":
             return 0 if p.used(a.name) else 1
+        elif a.action == "own":
+            for line in own_lines(*p.own_choices()):
+                print(line)
         elif a.action == "set":
             changed = p.set_default(a.name)
             print("%s is %s Steam's default Proton" % (a.name, "now" if changed else "already"))
@@ -293,6 +323,8 @@ def main(argv=None):
             else:
                 print("%s: %s" % (s["name"], "installed" if s["installed"] else "not installed"))
                 print("Steam's default Proton: %s" % (s["error"] or s["default"] or "Steam's own choice"))
+                for line in own_lines(s["own_games"], s["own_non_steam"]):
+                    print(line)
     except (so.Refused, OSError) as e:
         print("refused: %s" % e, file=sys.stderr)
         return 1

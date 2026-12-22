@@ -1,6 +1,11 @@
 """Frame times of a game run through Proton, from what Wine itself writes. Nothing is loaded into or attached to the
 game by Norn.
 
+A Proton with the frame-time interface publishes them by itself (norn_ftring.py): while frame measuring is on, the
+monitor keeps its directory there and reads it, and a game with such records is measured from them only. Their clock
+is CLOCK_MONOTONIC, the log's is CLOCK_MONOTONIC_RAW; the two are kept in separate Frames and never mixed. For other
+Proton builds:
+
 The launch wrapper sets WINEDEBUG=+microsecs,+pid,+fps (and +frametime where the game's Proton has that channel) and
 writes the matching lines, unchanged, to  $XDG_RUNTIME_DIR/norn/wine-fps/<AppId>.log  (NORN_WINE_FPS_DIR overrides
 the directory). It keeps that file bounded and may replace or truncate it at any time.
@@ -27,6 +32,8 @@ import time
 
 import norn_cache
 import norn_common as gp
+import norn_ftring
+import norn_launch
 import norn_switches
 
 PAUSE_GAP = 1.0                 # seconds; a longer interval is a pause, not a frame
@@ -46,6 +53,8 @@ STALE_AFTER = 60                # a log last written this long before its sessio
 AVERAGE_ONLY = ("average only, from Wine's frame counter. Lows and stutters need a GE-Proton build with Norn's frame-time "
                 "patch (see the README)")
 READ_LIMIT = 16 << 20           # bytes read from a log in one pass
+LIVE_WINDOW = 5                 # seconds: the running game's window is the one with the most frames in this time
+LIVE_STALE = 15                 # seconds; older live numbers are not shown
 FEATURES_EVERY = 30             # seconds between looks at which features are applied
 # the header starts the line: seconds and microseconds, or the two halves of a wrapped (negative) value
 FRAME_RE = re.compile(r"\s*(\d{1,10})\.(\d{10}|\d{6}):((?:[0-9a-f]{4,8}:)+)trace:frametime:\w{1,64} "
@@ -75,6 +84,24 @@ def wine_log_path(appid):
             return None
         d = os.path.join(run, gp.APP_ID, "wine-fps")
     return os.path.join(d, "%d.log" % appid)
+
+
+def live_path():
+    """Where the monitor writes the running games' numbers, for the "norn" command."""
+    run = os.environ.get("XDG_RUNTIME_DIR")
+    return os.path.join(run, gp.APP_ID, "frames-now.json") if run else None
+
+
+def read_live():
+    """{AppId text: numbers of a running game}, or None when no monitor has written any lately."""
+    try:
+        with open(live_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if not 0 <= time.monotonic() - data["at"] <= LIVE_STALE:
+            return None
+        return dict(data["games"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def wine_now():
@@ -237,22 +264,8 @@ class Frames:
                     self.wrapped += 1
                 self.gap()
                 return
-            if t <= self.after:
-                return
-            s = self.streams.get(p[1])
-            if s is None:
-                if len(self.streams) >= MAX_STREAMS:
-                    del self.streams[min(self.streams, key=lambda k: self.streams[k].stats.frames)]
-                s = self.streams[p[1]] = Stream(t)
-            else:
-                if t <= s.last:
-                    return              # repeated (a rewritten log) or damaged
-                if s.joined and t - s.last <= PAUSE_GAP * 1000000:
-                    s.stats.add((t - s.last) / 1000000, t / 1000000)
-                    if self.sink:
-                        self.sink(p[1], t, (t - s.last) / 1000000)
-            s.last, s.joined = t, True
-            self.newest = max(self.newest, t)
+            if t > self.after:
+                self.frame(p[1], t)
         elif "trace:fps:" in line:
             p = parse_fps_line(line)
             if p is None or p[0] is None:
@@ -279,11 +292,29 @@ class Frames:
             c.lines += 1
             self.newest = max(self.newest, usec)
 
-    def result(self):
-        """{"source": "frametime" | "fps" | None, "measured", "reason", and the numbers that source gives}."""
+    def frame(self, key, t):
+        """One present call of the window key at t (microseconds of the source's clock)."""
+        s = self.streams.get(key)
+        if s is None:
+            if len(self.streams) >= MAX_STREAMS:
+                del self.streams[min(self.streams, key=lambda k: self.streams[k].stats.frames)]
+            s = self.streams[key] = Stream(t)
+        else:
+            if t <= s.last:
+                return                  # repeated (a rewritten log) or damaged
+            if s.joined and t - s.last <= PAUSE_GAP * 1000000:
+                s.stats.add((t - s.last) / 1000000, t / 1000000)
+                if self.sink:
+                    self.sink(key, t, (t - s.last) / 1000000)
+        s.last, s.joined = t, True
+        self.newest = max(self.newest, t)
+
+    def result(self, window=None):
+        """{"source": "frametime" | "fps" | None, "measured", "reason", and the numbers that source gives}. window:
+        the Stream to report instead of the one game_of() takes."""
         r = lambda v: None if v is None else round(v, 2)
         damaged = self.bad > MAX_BAD * self.lines
-        s = game_of(list(self.streams.values()),
+        s = game_of([window] if window else list(self.streams.values()),
                    lambda s: s.stats.frames >= MIN_FRAMES and s.stats.total >= MIN_SECONDS, lambda s: s.stats.total)
         if s and not damaged:
             main = s.stats
@@ -452,6 +483,10 @@ class Session:
         self.appid, self.start = appid, now
         self.tail = Tail(path)
         self.frames = Frames(after, clock)
+        self.ring = Frames(0, None)     # from the frame-time interface; its own clock
+        self.lost = 0                   # records of the interface overwritten before they were read
+        self.proton = None              # None: not looked yet; else whether it is a Proton game
+        self.provided = False           # its Proton has the interface
         self.wall = time.time()
         self.features = {}
         self.asked = None
@@ -467,7 +502,8 @@ def stale(path, since):
 class Monitor:
     """Driven by the watcher's loop: follows the log of every running game and stores a result when it ends."""
 
-    def __init__(self, dry=False, clock=None, names=None, preload=None, features=None, now=None, happened=None):
+    def __init__(self, dry=False, clock=None, names=None, preload=None, features=None, now=None, happened=None,
+                 enabled=None, ring=None):
         self.dry = dry
         self.clock = clock or time.monotonic
         self.names = names
@@ -479,9 +515,19 @@ class Monitor:
         self.sink = None                # sink(reaper, window, microseconds, seconds) for every frame followed
         self.upto = {}                  # appid -> microseconds already used by a stored session
         self.asking = None
+        self.enabled = enabled or (lambda: norn_launch.load_config()["measure_frames"])
+        self.ring = ring or norn_ftring.Reader()
+        self.on = None                  # the frame measuring switch as last seen; None: not yet
+        self.leftover = False           # switched off, but the interface's directory could not be removed
+        self.owner = {}                 # PID in a game's process tree -> reaper (pid, start)
+        self.published = False
+        self.failed = False
 
-    def tick(self, games):
-        """games: {reaper (pid, start): AppId} of the Steam games running now."""
+    def tick(self, games, procs=None):
+        """games: {reaper (pid, start): AppId} of the Steam games running now; procs: the watcher's process scan,
+        without which the frame-time interface is not read."""
+        self.switch()
+        self.poll()                     # before the ended sessions are stored
         for k in [k for k in self.sessions if k not in games]:
             self.finish(k)
         for k, appid in games.items():
@@ -489,11 +535,120 @@ class Monitor:
             if k not in self.sessions and path:
                 self.sessions[k] = Session(appid, path, self.clock(), self.used(appid, path), self.now)
                 if self.sink:
-                    self.sessions[k].frames.sink = lambda w, t, dt, k=k: self.sink(k, w, t, dt)
+                    self.connect(k, self.sessions[k])
         for s in self.sessions.values():
             self.follow(s)
-            if s.tail.seen:
+            if s.tail.seen or s.ring.streams:
                 self.sample(s)
+        if self.on and procs is not None:
+            self.attribute(games, procs)
+            self.poll()
+
+    def connect(self, k, s):
+        """Give the live tuner every frame of this game, from one source only and always in Wine's clock (the interface
+        stamps CLOCK_MONOTONIC, the log CLOCK_MONOTONIC_RAW; the two drift apart slowly)."""
+        def from_log(window, t, dt):
+            if not s.ring.streams:
+                self.sink(k, window, t, dt)
+
+        def from_ring(window, t, dt):
+            self.sink(k, window, t + wine_now() - time.monotonic_ns() // 1000, dt)
+        s.frames.sink, s.ring.sink = from_log, from_ring
+
+    def switch(self):
+        """The directory of the frame-time interface exists while frame measuring is on. An unreadable settings file
+        changes nothing."""
+        try:
+            on = bool(self.enabled())
+        except (OSError, ValueError):
+            return
+        if on:
+            if not self.dry:
+                self.ring.create()
+        elif (self.on is not False or self.leftover) and not self.dry:
+            self.unpublish()
+            self.leftover = not self.ring.remove()      # else tried again at the next tick
+        self.on = on
+
+    def attribute(self, games, procs):
+        """Note which game each process belongs to; only those processes' files are read."""
+        trees = {}
+        for k in games:
+            s = self.sessions.get(k)
+            if s is None or k[0] not in procs:
+                continue
+            for pid in gp.descendants(procs, k[0]):
+                trees[pid] = k
+            if s.proton is None:
+                directory = norn_launch.find_proton(procs[k[0]].argv)
+                s.proton = directory is not None
+                s.provided = s.proton and norn_launch.has_interface(directory)
+        # a PID that is gone stays attributed: its file holds its last records
+        self.owner = {pid: k for pid, k in self.owner.items() if pid not in procs and k in self.sessions}
+        self.owner.update(trees)
+
+    def poll(self):
+        """Read what the frame-time interface has and write the running games' numbers. About once a second."""
+        if not self.on or self.dry:        # reading also removes the files of ended processes
+            return
+        try:
+            for pid, (new, lost) in self.ring.poll(set(self.owner)).items():
+                s = self.sessions.get(self.owner.get(pid))
+                if s is None:
+                    continue
+                if lost:
+                    if not s.lost:
+                        log("AppId=%d: frame records were lost (read too late)" % s.appid)
+                    s.lost += lost
+                    for key, stream in s.ring.streams.items():
+                        if key[0] == pid:
+                            stream.joined = False
+                for t, surface, _flags in sorted(new):     # written as calls return: not always in order
+                    s.ring.frame((pid, surface), t // 1000)
+            self.publish()
+        except Exception as e:          # the watcher goes on whatever happens here
+            if not self.failed:
+                self.failed = True
+                log("frame-time interface error: %r" % (e,))
+
+    def live(self, s):
+        """What is shown about a running game."""
+        if s.ring.streams:
+            since = time.monotonic_ns() // 1000 - LIVE_WINDOW * 1000000
+            window = max(s.ring.streams.values(), key=lambda x: x.since(since))
+            r = s.ring.result(window if window.since(since) else None)
+        elif s.frames.lines or s.frames.fps:
+            r = s.frames.result()
+        else:
+            return {"state": "waiting" if s.provided or s.proton is None else
+                             "unavailable" if s.proton else "not_proton"}
+        if not r["measured"]:
+            return {"state": "waiting"}
+        out = {k: r[k] for k in ("source", "avg_fps", "low1_fps", "low01_fps", "stutters") if k in r}
+        return dict(out, state="measured", lost=s.lost)
+
+    def publish(self):
+        path = live_path()
+        if self.dry or not path:
+            return
+        if not self.sessions:
+            self.unpublish()
+            return
+        games = {str(s.appid): self.live(s) for s in self.sessions.values()}
+        try:
+            norn_cache.write_private(path, json.dumps({"at": time.monotonic(), "games": games}).encode())
+            self.published = True
+        except OSError as e:
+            log("could not write the current frame times: %s" % e)
+
+    def unpublish(self):
+        path = live_path()
+        if path and (self.published or self.on is None):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            self.published = False
 
     def used(self, appid, path):
         """The newest time of this game's log that is already part of a session, also one of an earlier watcher. It is
@@ -537,10 +692,18 @@ class Monitor:
                 norn_cache.write_private(s.tail.path[:-4] + ".upto", b"%d" % self.upto[s.appid])
             except OSError as e:
                 log("could not note how far the log was read: %s" % e)
-        # no log, or one nothing wrote to: the game was not measured through the wrapper, which is not a result
-        if self.dry or not s.tail.seen or self.clock() - s.start < MIN_SECONDS or stale(s.tail.path, s.wall):
+        ring = bool(s.ring.streams)     # then the interface's records are the result, whatever the log holds
+        # no records, and no log or one nothing wrote to: the game was not measured, which is not a result
+        if self.dry or self.clock() - s.start < MIN_SECONDS \
+                or not (ring or s.tail.seen and not stale(s.tail.path, s.wall)):
             return
-        record = dict(s.frames.result(), when=int(time.time()),
+        result = (s.ring if ring else s.frames).result()
+        if ring:
+            if not result["measured"]:
+                result["reason"] = "too few frames"
+            if s.lost:
+                result["lost"] = s.lost
+        record = dict(result, when=int(time.time()),
                       features={f: bool(s.features.get(f)) for f in norn_switches.FEATURES})
         record["features"]["preload"] = bool(self.happened(game_key(s.appid), s.wall - 5))
         record["features"]["preload_enabled"] = bool(self.preload())
@@ -554,5 +717,9 @@ class Monitor:
                               else "not measured: " + record["reason"]))
 
     def shutdown(self):
+        self.poll()
         for k in list(self.sessions):
             self.finish(k)
+        if not self.dry:
+            self.unpublish()
+            self.ring.remove()          # nobody reads now: the games stop writing; made again at the next start

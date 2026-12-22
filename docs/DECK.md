@@ -17,7 +17,11 @@ Everything is recorded first and put back when the game ends, on `norn off`, whe
 after a crash and by `norn --reset`. No `dmem` file is written (SteamOS's own `dmemcg-booster` handles video memory).
 The core split, cache split, job pausing and the RAM cache are not available. Live tuning ([TUNING.md](TUNING.md); `norn
 tune auto`, by default it only watches) may give a game's scope one thread per physical core for short trials; it enables
-the cpuset controller on the way down for that and turns it off again after the game. SD card options (all off by default) are
+the cpuset controller on the way down for that and turns it off again after the game.
+`norn set frame_times on` measures games on a
+Proton with the frame-time interface without any launch option (README, "Frame times"); `norn status` shows the running
+game's numbers. `norn doctor` does not ask `kscreen-doctor` about variable refresh rate in Gaming Mode or without a
+display (it would crash there). SD card options (all off by default) are
 described in [CLI.md](CLI.md#sd-card).
 
 The Deck's `norn@.service` and `norn-watch.service` also state the layout (`Environment=NORN_LAYOUT=scopes`). With it,

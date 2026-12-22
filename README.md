@@ -73,7 +73,8 @@ only) and `install.sh` from the source. Nothing has been tested with a real game
 
 ### Proton for frame times
 
-Norn does not need a particular Proton, except for frame times. Detailed frame times (1% and 0.1% lows, stutters)
+Norn does not need a particular Proton, except for frame times. A Proton with the frame-time interface (see "Frame
+times") gives everything with no launch option. Otherwise detailed frame times (1% and 0.1% lows, stutters)
 require a GE-Proton build with Norn's frame-time patch. GE's own releases do not have it; the patched builds are at
 [marthofdoom/proton-ge-custom](https://github.com/marthofdoom/proton-ge-custom/releases). They are unofficial: please do not
 report problems with them to GE or Valve. Other Proton versions give average frame rates only, where they report them.
@@ -306,10 +307,15 @@ development machine (three scans per session, in the low-priority process). It h
 ## Frame times (experimental)
 
 For games run through Proton, Norn can note per session the average frame rate, 1% and 0.1% low, stutters and length,
-listed in the window's Cache tab. It uses only what Wine itself writes when asked through `WINEDEBUG`: nothing of
-Norn's is loaded into or attached to the game. It is off until you tick "Measure frame rates" on the Launch page, works
-only for games whose launch options use `norn-run` and whose Proton build is recognised, and the results are recorded by
-the watcher. A game whose own `WINEDEBUG` turns something on is not measured. Not tested with a real game.
+listed in the window's Cache tab, and shows them for a running game in `norn status` and `norn games`. It uses only
+what Proton itself publishes: nothing of Norn's is loaded into or attached to the game, and nothing is read from its
+memory. It is off until you tick "Measure frame rates" on the Launch page (or `norn set frame_times on`), and the
+results are recorded by the watcher. Not tested with a real game.
+
+With a Proton that has the frame-time interface, every Proton game is measured, with no launch option: Norn creates a
+folder in `/dev/shm` in which Proton keeps the present times, and reads it. Other Proton builds are measured only for
+games whose launch options use `norn-run` and whose build is recognised, from what Wine writes when asked through
+`WINEDEBUG`; a game whose own `WINEDEBUG` turns something on is not measured. For those:
 
 - Every frame needs the `frametime` debug channel: a GE-Proton build with Norn's patch (see
   "Proton for frame times").

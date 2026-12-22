@@ -156,6 +156,20 @@ class Plan(Base):
         os.utime(so, ns=(st.st_atime_ns, st.st_mtime_ns))       # same size and time: the cached answer is used
         self.assertIn(b"+frametime", self.make(argv)["env"][b"WINEDEBUG"])
 
+    def test_a_build_with_the_interface_gets_no_winedebug(self):
+        for n, arch in enumerate(("x86_64", "i386")):
+            argv = self.proton("GE-Proton11-1", name="ft%d" % n)
+            so = "%s/files/lib/wine/%s-unix/win32u.so" % (os.path.dirname(argv[4]), arch)
+            put(so, "\0PROTONFT\0")                        # the magic alone does not tell
+            self.assertIn(b"WINEDEBUG", self.make(argv)["env"], arch)
+            put(so, "\0PROTON_FRAMETIME_DIR\0frametime, but no channel\0")
+            p = self.make(argv)
+            self.assertNotIn(b"WINEDEBUG", p["env"], arch)
+            self.assertIsNone(p["frames"])
+            self.assertEqual(p["stale"], self.tmp + "/run/norn/wine-fps/42.log")     # an earlier start's lines go
+            self.assertIn(b"WINE_CPU_TOPOLOGY", p["env"])
+            self.assertTrue(nlr.has_interface(os.path.dirname(argv[4])))
+
     def test_unknown_build_and_native_game_get_affinity_only(self):
         for argv in (self.proton("my-build-3"), ["/games/native game", "--x"]):
             p = self.make(argv)

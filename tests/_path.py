@@ -20,3 +20,6 @@ os.environ["NORN_FRAMES_STATE"] = _iso + "/frames"
 os.environ["NORN_WINE_FPS_DIR"] = _iso + "/wine-fps"
 os.environ["NORN_TUNE_STATE"] = _iso + "/tune"
 os.environ["NORN_TUNE_MODE"] = "off"       # a game in a watcher test is not tuned, whatever this PC has set
+# never the real frame-time directory, and never the user's own launch settings
+os.environ["PROTON_FRAMETIME_DIR"] = _iso + "/frametime"
+os.environ["NORN_LAUNCH_CONFIG"] = _iso + "/launch.json"

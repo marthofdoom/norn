@@ -7,6 +7,12 @@
   its root helper and switch service refuse a switches file holding `TUNE=` as a whole, so remove that line from
   `/var/lib/norn/UID.switches` first.
 - The health check no longer reads the environment of the game's own processes, only that of Proton's start script.
+- Frame times from Proton's frame-time interface: with `frame_times` on, a game on a Proton that has it is measured
+  without a launch option, and `norn-run` adds no `WINEDEBUG` options for it. Not yet tested with a real game.
+- `norn status` and `norn games` show the running game's average frame rate and lows, or say why there are none.
+- `norn doctor`: `kscreen-doctor` is not started in Gaming Mode or without a display (it dumped core); in the Deck's
+  layout a running game is no longer reported as "No game is active".
+- `norn proton status` and the Deck installer list the games that have their own Proton setting. None is changed.
 
 ## 0.2.1 - 2026-12-21
 

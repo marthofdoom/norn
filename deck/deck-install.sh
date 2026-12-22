@@ -972,6 +972,7 @@ do_install() {
         [ -z "$skipped_default" ] || warn "the default Proton was not set; later: $RP/var/lib/norn-app/deck-install.sh proton default"
     fi
     [ -z "$STEAM_FAILED" ] || rc=1
+    [ ! -f "$LIB/norn_proton.py" ] || proton_py own 2>/dev/null      # only lists; a game's setting is never changed
     if [ "$rc" = 0 ]; then note "Norn $VERSION is installed."
     else warn "finished with problems (see above); running the installer again is safe"; fi
     return "$rc"

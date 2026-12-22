@@ -81,6 +81,20 @@ def run_cmd(cmd):
         return None
 
 
+def usable_display(env=os.environ):
+    """Whether a Qt program started here would find a local Wayland or X server."""
+    wayland = env.get("WAYLAND_DISPLAY")
+    if wayland:
+        path = os.path.join(env.get("XDG_RUNTIME_DIR") or "/nonexistent", wayland)
+        try:
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                return True
+        except OSError:
+            pass
+    m = re.fullmatch(r"(?:unix)?:([0-9]+)(?:\.[0-9]+)?", env.get("DISPLAY") or "")
+    return bool(m) and os.path.exists("/tmp/.X11-unix/X" + m.group(1))
+
+
 def user_groups():
     try:
         return {grp.getgrgid(g).gr_name for g in os.getgroups()}
@@ -98,6 +112,9 @@ class Health:
         self.which = shutil.which
         self.groups = user_groups
         self.service_active = gp.systemctl_active
+        self.display = usable_display
+        self.gaming_mode = lambda: (os.environ.get("XDG_CURRENT_DESKTOP") == "gamescope"
+                                    or self.service_active(True, "gamescope-session.target") is True)
         self.group_exists = lambda n: bool(self._grp(n))
         self.usercg = usercg if usercg is not None else gp.USERCG
         self.signal = gp.signal_path()
@@ -165,6 +182,12 @@ class Health:
         item = "Variable refresh rate"
         if not self.which("kscreen-doctor"):
             return row("vrr", item, NA, "kscreen-doctor (KDE) was not found.", "Check your display settings by hand.")
+        # without a desktop session kscreen-doctor aborts and dumps core: it is not started
+        if self.gaming_mode():
+            return row("vrr", item, NA, "Not checked in Gaming Mode.", "Check your display settings by hand.")
+        if not self.display():
+            return row("vrr", item, NA, "Not checked: no Wayland or X display from here.",
+                       "Run this in the desktop session, or check your display settings by hand.")
         out = self.run(["kscreen-doctor", "-o"])
         if out is None:
             return row("vrr", item, NA, "kscreen-doctor did not answer.", "Check your display settings by hand.")
@@ -351,8 +374,19 @@ class Health:
         return row("conf", item, INFO, found)
 
     def game_now(self):
-        on = gp.signal_fresh(self.signal)
-        return row("game", "Game mode active now", INFO, "A game is active." if on else "No game is active.")
+        item = "Game mode active now"
+        if gp.signal_fresh(self.signal):
+            return row("game", item, INFO, "A game is active.")
+        if "scopes" in (gp.conf_layout(self.conf_file, self.conf_owner), gp.forced_layout()):
+            # each game has a scope of its own here: say what runs, not only what the watcher signalled
+            proc = self.p("/proc")
+            procs, launchers = gp.scan(proc=proc), gp.load_launchers()
+            names = sorted(self.names.name(gp.appid(p)) for pid, p in procs.items()
+                           if gp.is_reaper(p) and gp.tree_active(procs, pid, *launchers))
+            if names:
+                return row("game", item, ATTENTION, "Running: %s, but the watcher has not signalled a game, so nothing "
+                           "is protected for it." % ", ".join(names), "Run: norn logs")
+        return row("game", item, INFO, "No game is active.")
 
     def cpu_info(self):
         out = []

@@ -77,6 +77,33 @@ def running_games():
             if gp.is_reaper(p) and gp.tree_active(procs, pid, *launchers)}
 
 
+def game_frames(appids):
+    """{appid: {"state", and when "measured" the numbers}} for running games, from what the watcher last wrote."""
+    try:
+        on = norn_launch.load_config()["measure_frames"]
+    except (OSError, ValueError):
+        on = False
+    live = norn_framelog.read_live() if on else None
+    missing = {"state": "no_data" if on else "off"}
+    return {a: (live or {}).get(a, missing) for a in appids}
+
+
+def frames_text(f):
+    if f.get("state") == "measured":
+        out = "%.1f fps average" % f["avg_fps"]
+        for key, word in (("low1_fps", "1% low"), ("low01_fps", "0.1% low")):
+            if f.get(key) is not None:
+                out += ", %s %.1f" % (word, f[key])
+        if f.get("stutters") is not None:
+            out += ", %d stutter(s)" % f["stutters"]
+        return out + (", %d record(s) lost" % f["lost"] if f.get("lost") else "")
+    return {"off": "frame times: off (norn set frame_times on)",
+            "waiting": "frame times: not enough frames yet",
+            "unavailable": "no frame times: this Proton does not provide them",
+            "not_proton": "no frame times: not a Proton game"}.get(f.get("state"),
+                                                                  "no frame times: the watcher has not reported any")
+
+
 def feature(on, supported, applied, reason):
     return {"on": bool(on), "supported": bool(supported), "applied": bool(applied), "reason": reason}
 
@@ -113,12 +140,13 @@ def collect_status():
     scopes = st.get("scopes", {}) if st else {}
     protect = st.get("protect") if st else None
     games = running_games()
+    frames = game_frames(games)
     data = {"version": VERSION, "layout": layout, "helper": helper,
             "error": error.text if error else (st["features"]["pause"]["reason"] if helper != "ok" else ""),
             "watcher": {True: "running", False: "not running", None: "unknown"}[watcher],
             "protection": "unknown" if protect is None else "on" if protect["on"] else "off",
             "game_active": bool(st and st["game_active"]),
-            "games": [{"appid": a, "name": n} for a, n in sorted(games.items())],
+            "games": [{"appid": a, "name": n, "frames": frames[a]} for a, n in sorted(games.items())],
             "features": feats,
             "protected_mib": scopes.get("protected_mib"),
             "game_scopes": scopes.get("games", 0), "companion_scopes": scopes.get("companions", 0)}
@@ -131,6 +159,7 @@ def status_text(d):
            "Root helper:   %s%s" % (d["helper"], " (%s)" % d["error"] if d["error"] else ""),
            "Watcher:       %s" % d["watcher"],
            "Games running: %s" % (", ".join(g["name"] for g in d["games"]) or "none")]
+    out += ["  %s: %s" % (g["name"], frames_text(g["frames"])) for g in d["games"]]
     if d["protected_mib"] is not None:
         out.append("Protected now: %d MiB (%d game scope(s), %d companion scope(s))"
                    % (d["protected_mib"], d["game_scopes"], d["companion_scopes"]))
@@ -270,7 +299,8 @@ def cmd_set(a):
         norn_launch.save_config(cfg)
     print("%s is %s." % (name, a.value))
     if name == "frame_times" and on:
-        print("Only games with norn-run in their launch options are measured (norn options <id>).")
+        print("Games on a Proton with the frame-time interface are measured as they are. Others need norn-run in their "
+              "launch options (norn options <id>).")
     return OK
 
 
@@ -347,12 +377,18 @@ def cmd_games(a):
     games = [{"appid": k, "name": v["name"], "shortcut": v["shortcut"], "cores": cores_of(cfg, k),
               "running": k in running} for k, v in known_games().items()]
     games.sort(key=lambda g: (g["name"].lower(), g["appid"]))
+    frames = game_frames([g["appid"] for g in games if g["running"]])
+    for g in games:
+        if g["running"]:
+            g["frames"] = frames[g["appid"]]
     default = cfg["layout"] or norn_layout.ALL
     if a.json:
         dump({"games": games, "default_cores": default})
         return OK
     for g in games:
         print("%-12s %-8s %s%s" % (g["appid"], g["cores"], g["name"], "  (running)" if g["running"] else ""))
+        if g["running"]:
+            print("%22s%s" % ("", frames_text(g["frames"])))
     print("Cores for games set to \"default\": %s" % default)
     return OK
 

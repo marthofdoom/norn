@@ -37,7 +37,7 @@ modules:
     buildsystem: simple
     build-commands:
       - install -d /app/lib/norn
-      - install -m 644 src/norn-gui.py src/norn_cache.py src/norn_common.py src/norn_data.py src/norn_framelog.py src/norn_health.py src/norn_launch.py src/norn_launch_page.py src/norn_layout.py src/norn_portal.py src/norn_steamopts.py src/norn_switches.py src/norn_tune.py src/norn_ui.py src/norn_verify.py src/norn_version.py /app/lib/norn/
+      - install -m 644 src/norn-gui.py src/norn_cache.py src/norn_common.py src/norn_data.py src/norn_framelog.py src/norn_ftring.py src/norn_health.py src/norn_launch.py src/norn_launch_page.py src/norn_layout.py src/norn_portal.py src/norn_steamopts.py src/norn_switches.py src/norn_tune.py src/norn_ui.py src/norn_verify.py src/norn_version.py /app/lib/norn/
       - chmod 755 /app/lib/norn/norn-gui.py
       - install -d /app/bin
       - |
