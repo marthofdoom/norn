@@ -93,9 +93,10 @@ GE-Proton releases after GE-Proton11-19. Until then, a reboot helps.
 is named after it because it also contains Windows spatial audio changes.
 
 - **Merismus switched on for everything** (tray icon): games need no launch option for it, with any Proton.
-- **Games that use Windows spatial audio,** such as GTA V Enhanced: with the build above, add
-  `PROTON_SPATIAL_AUDIO_OBJECTS=128` in front of the launch options, otherwise side, back and height sounds play on the
-  wrong channels. A fix without an option is [proposed to GE](https://github.com/GloriousEggroll/proton-ge-custom/pull/1171).
+- **Games that use Windows spatial audio,** such as GTA V Enhanced, also need no option with the build above: it detects
+  Merismus when Merismus offers 7.1 (`layout = "auto"` or `"7.1"`). Without Merismus, for example on real surround speakers,
+  add `PROTON_SPATIAL_AUDIO_OBJECTS=128` in front of the launch options. Other Protons play some of these games' sounds on
+  the wrong channels; a fix is [proposed to GE](https://github.com/GloriousEggroll/proton-ge-custom/pull/1171).
 
 ### Debian package
 
