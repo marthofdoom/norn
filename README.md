@@ -74,16 +74,28 @@ frame times have run with two games so far, GTA V Enhanced on a Steam Deck and S
 
 ### Proton for frame times
 
-Norn does not need a particular Proton, except for frame times. A Proton with the frame-time interface (see "Frame
-times") gives everything with no launch option. Otherwise detailed frame times (1% and 0.1% lows, stutters)
-require a GE-Proton build with Norn's frame-time patch. GE's own releases have neither
-([pull request 1164](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164) proposes the interface); the patched build is
-[GE-Proton11-19-merismus](https://github.com/marthofdoom/proton-ge-custom/releases/tag/GE-Proton11-19-merismus), which has the interface. They are unofficial: please do not
-report problems with them to GE or Valve. Other Proton versions give average frame rates only, where they report them.
+Norn does not need a particular Proton, except for exact frame times (1% and 0.1% lows, stutters). Those come from
+[GE-Proton11-19-merismus](https://github.com/marthofdoom/proton-ge-custom/releases/tag/GE-Proton11-19-merismus), an unofficial
+GE-Proton build with a frame-time interface. With it, every Proton game is measured **with no launch option**. Please do not
+report problems with that build to GE or Valve.
 
-Wine's precise log times are wrong once the PC has been up for more than 10.67 days (time asleep not counted), so
-measuring then needs a reboot or a Proton with the fix: the patched builds have it, and it is proposed to GE in
-[pull request 1164](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164).
+GE's own releases don't have the interface and won't get it: GE
+[declined it](https://github.com/GloriousEggroll/proton-ge-custom/pull/1164) because it would have to be kept stable for good.
+Other Proton versions give average frame rates only, where they report them, and need `norn-run` in the launch options.
+
+Wine's precise log times are wrong once the PC has been up for more than 10.67 days (time asleep not counted). This only
+matters for measuring without the interface. The build above has the fix, and GE has accepted it, so it should be in
+GE-Proton releases after GE-Proton11-19. Until then, a reboot helps.
+
+### With Merismus (3D sound for headphones)
+
+[Merismus](https://github.com/marthofdoom/hrtf-linux) is a separate, optional project; Norn works without it. The build above
+is named after it because it also contains Windows spatial audio changes.
+
+- **Merismus switched on for everything** (tray icon): games need no launch option for it, with any Proton.
+- **Games that use Windows spatial audio,** such as GTA V Enhanced: with the build above, add
+  `PROTON_SPATIAL_AUDIO_OBJECTS=128` in front of the launch options, otherwise side, back and height sounds play on the
+  wrong channels. A fix without an option is [proposed to GE](https://github.com/GloriousEggroll/proton-ge-custom/pull/1171).
 
 ### Debian package
 
@@ -319,7 +331,7 @@ folder in `/dev/shm` in which Proton keeps the present times, and reads it. Othe
 games whose launch options use `norn-run` and whose build is recognised, from what Wine writes when asked through
 `WINEDEBUG`; a game whose own `WINEDEBUG` turns something on is not measured. For those:
 
-- Every frame needs the `frametime` debug channel: a GE-Proton build with Norn's patch (see
+- Every frame needs the `frametime` debug channel, which only Norn's patched GE-Proton builds have (see
   "Proton for frame times").
 - Other Protons give Wine's `fps` lines where they report them: the average only.
 - Otherwise, and for native Linux games: not measured.
